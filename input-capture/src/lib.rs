@@ -265,6 +265,10 @@ pub struct InputCapture {
     /// 1.0; old peers that don't send this event leave the entry
     /// unset, matching the previous behavior.
     peer_sensitivity: HashMap<Position, f64>,
+    /// Optional half-open cross-axis range (host coordinates) per position.
+    /// While it overlaps the display layout, leave and return fractions on
+    /// that edge are measured over it instead of the whole bounding union.
+    cross_axis_ranges: HashMap<Position, (i32, i32)>,
     /// True when wall_pressure has crossed `release_threshold_px` and
     /// `wall_press_timer` has been armed but not yet either elapsed
     /// or been cancelled. Cleared when the peer's handover Leave
@@ -315,6 +319,28 @@ pub(crate) fn normalize_cursor_in_layout(
     let nx = ((cx - origin_x) as f32 / host_w as f32).clamp(0.0, 1.0);
     let ny = ((cy - origin_y) as f32 / host_h as f32).clamp(0.0, 1.0);
     Some((nx, ny))
+}
+
+/// Re-measures the cross-axis component of `normalized`, a backend's
+/// union-normalized `Begin` cursor, over `range` on `edge`. Returns `None`
+/// when `range` does not overlap `layout`, or when `layout` does not reproduce
+/// `normalized`: the backend measured on the display snapshot that produced
+/// the crossing, and a racing hotplug must not mix two geometries.
+fn normalize_cursor_in_range(
+    layout: &DisplayLayout,
+    edge: DisplayEdge,
+    cursor: (i32, i32),
+    normalized: (f32, f32),
+    range: (i32, i32),
+) -> Option<(f32, f32)> {
+    if normalize_cursor_in_layout(layout, cursor) != Some(normalized) {
+        return None;
+    }
+    let fraction = layout.cross_fraction_in_range(edge, cursor, range)? as f32;
+    Some(match edge {
+        DisplayEdge::Left | DisplayEdge::Right => (normalized.0, fraction),
+        DisplayEdge::Top | DisplayEdge::Bottom => (fraction, normalized.1),
+    })
 }
 
 fn wrapping_generation_is_newer(current: u32, candidate: u32) -> bool {
@@ -440,6 +466,19 @@ impl InputCapture {
         modifier: Option<CrossingModifier>,
     ) -> Result<(), CaptureError> {
         self.capture.set_crossing_modifier(pos, modifier).await
+    }
+
+    /// Restrict the cross axis of the edge at `pos` to `range`, a half-open
+    /// `start..end` in host display coordinates (y for left/right, x for
+    /// top/bottom). While the range overlaps the display layout, the leave
+    /// fraction reported in `Begin` and the return warp on release are
+    /// measured over it instead of the whole bounding union. `None` restores
+    /// the union.
+    pub fn set_cross_axis_range(&mut self, pos: Position, range: Option<(i32, i32)>) {
+        match range {
+            Some(range) => self.cross_axis_ranges.insert(pos, range),
+            None => self.cross_axis_ranges.remove(&pos),
+        };
     }
 
     /// release mouse
@@ -734,6 +773,31 @@ impl InputCapture {
         normalize_cursor_in_layout(&self.capture.display_layout()?, cursor)
     }
 
+    /// Re-measure the cross-axis component of a backend's union-normalized
+    /// `Begin` cursor over the range configured for `pos`. Returns `None`, so
+    /// the backend's value stays untouched, when no range is set or it does
+    /// not overlap the display layout.
+    fn range_normalized_cursor(
+        &self,
+        pos: Position,
+        cursor: (i32, i32),
+        normalized: (f32, f32),
+    ) -> Option<(f32, f32)> {
+        let &range = self.cross_axis_ranges.get(&pos)?;
+        let layout = self.capture.display_layout()?;
+        let Some(ranged) =
+            normalize_cursor_in_range(&layout, display_edge(pos), cursor, normalized, range)
+        else {
+            log::debug!(
+                "[cursor-pos] {pos} cross-axis range {range:?} not applied (no overlap with the \
+                 displays' bounding box, or the layout changed since the crossing): keeping {normalized:?}"
+            );
+            return None;
+        };
+        log::debug!("[cursor-pos] {pos} cross-axis range {range:?}: {normalized:?} -> {ranged:?}");
+        Some(ranged)
+    }
+
     /// Cursor warp target on the peer for a transition at `pos`,
     /// given the host's screen-space cursor position at the moment
     /// of crossing. Returns `None` when either the host's own
@@ -873,6 +937,17 @@ impl InputCapture {
         let (origin_x, origin_y) = bounds.origin();
         let nx = (gx / peer_w as f64).clamp(0.0, 1.0);
         let ny = (gy / peer_h as f64).clamp(0.0, 1.0);
+        let edge = display_edge(pos);
+        let ranged_target = self.cross_axis_ranges.get(&pos).and_then(|&range| {
+            let fraction = match edge {
+                DisplayEdge::Left | DisplayEdge::Right => ny,
+                DisplayEdge::Top | DisplayEdge::Bottom => nx,
+            };
+            layout.project_fraction_in_range(edge, fraction, range)
+        });
+        if ranged_target.is_some() {
+            return ranged_target;
+        }
         let host_w_i = host_w as i32;
         let host_h_i = host_h as i32;
         // Add the union origin back so the result is in pointer-event
@@ -897,7 +972,7 @@ impl InputCapture {
                 origin_y + host_h_i.saturating_sub(1),
             ),
         };
-        layout.project_point(display_edge(pos), rectangular_target)
+        layout.project_point(edge, rectangular_target)
     }
 
     /// Update the wall-press accumulator from one event coming up
@@ -1110,6 +1185,7 @@ impl InputCapture {
             confirmed_peer_layouts: HashSet::new(),
             peer_layout_generations: HashMap::new(),
             peer_sensitivity: HashMap::new(),
+            cross_axis_ranges: HashMap::new(),
             wall_press_pending: false,
             wall_press_deadline: Duration::from_millis(150),
             wall_press_timer: Box::pin(tokio::time::sleep(Duration::from_secs(0))),
@@ -1180,10 +1256,22 @@ impl Stream for InputCapture {
         };
 
         // error occurred
-        let (pos, event) = match event {
+        let (pos, mut event) = match event {
             Ok(e) => e,
             Err(e) => return Poll::Ready(Some(Err(e))),
         };
+
+        // Rewrite before the wall-press model and the outer task read it, so
+        // the peer's landing and its model agree.
+        if let CaptureEvent::Begin {
+            cursor: Some(cursor),
+            normalized_cursor: Some(normalized),
+        } = &mut event
+        {
+            if let Some(ranged) = self.range_normalized_cursor(pos, *cursor, *normalized) {
+                *normalized = ranged;
+            }
+        }
 
         match &event {
             CaptureEvent::Begin { .. } => self.backend_capture_released = false,
@@ -1434,6 +1522,55 @@ mod tests {
         assert_eq!(
             normalize_cursor_in_layout(&new_layout, cursor),
             Some((0.0, 500.0 / 1728.0))
+        );
+    }
+
+    #[test]
+    fn crossing_fraction_is_remeasured_over_a_cross_axis_range() {
+        use super::normalize_cursor_in_range;
+        use input_event::display::DisplayEdge;
+
+        // External display facing the peer, laptop hanging below it.
+        let layout = DisplayLayout::new([(0, 0, 1600, 900), (-320, 900, 1280, 800)]);
+
+        let right = (1599, 450);
+        let union = normalize_cursor_in_layout(&layout, right).unwrap();
+        assert_eq!(union.1, 450.0 / 1700.0);
+        assert_eq!(
+            normalize_cursor_in_range(&layout, DisplayEdge::Right, right, union, (0, 900)),
+            Some((union.0, 0.5))
+        );
+        assert_eq!(
+            normalize_cursor_in_range(&layout, DisplayEdge::Right, right, union, (2000, 3000)),
+            None,
+            "a range off the layout keeps the union fraction"
+        );
+
+        let bottom = (320, 1699);
+        let union_bottom = normalize_cursor_in_layout(&layout, bottom).unwrap();
+        assert_eq!(
+            normalize_cursor_in_range(
+                &layout,
+                DisplayEdge::Bottom,
+                bottom,
+                union_bottom,
+                (-320, 960)
+            ),
+            Some((0.5, union_bottom.1))
+        );
+
+        // The backend measured on a snapshot that still had the laptop; the
+        // current layout no longer reproduces it, so its value is kept.
+        let laptop_unplugged = DisplayLayout::new([(0, 0, 1600, 900)]);
+        assert_eq!(
+            normalize_cursor_in_range(
+                &laptop_unplugged,
+                DisplayEdge::Right,
+                right,
+                union,
+                (0, 900)
+            ),
+            None
         );
     }
 

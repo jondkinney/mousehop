@@ -403,14 +403,67 @@ impl DisplayLayout {
     /// `0.0..=1.0`, then projected through any gap. `1.0` maps to the final
     /// contained coordinate. Non-finite fractions return `None`.
     pub fn project_fraction(&self, edge: DisplayEdge, fraction: f64) -> Option<(i32, i32)> {
-        if !fraction.is_finite() {
-            return None;
-        }
         let bounds = self.bounds()?;
         let (cross_start, cross_length) = match edge {
             DisplayEdge::Left | DisplayEdge::Right => (bounds.y(), bounds.height()),
             DisplayEdge::Top | DisplayEdge::Bottom => (bounds.x(), bounds.width()),
         };
+        self.project_fraction_over(edge, fraction, cross_start, cross_length)
+    }
+
+    /// Like [`Self::project_fraction`], but measures the fraction across the
+    /// part of the half-open cross-axis `range` (`start..end`) that lies
+    /// within the bounding union. Returns `None` when `range` does not overlap
+    /// the union, so callers can fall back to [`Self::project_fraction`].
+    pub fn project_fraction_in_range(
+        &self,
+        edge: DisplayEdge,
+        fraction: f64,
+        range: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        let (cross_start, cross_length) = self.cross_range_overlap(edge, range)?;
+        self.project_fraction_over(edge, fraction, cross_start, cross_length)
+    }
+
+    /// Normalizes the cross-axis coordinate of `point` over the part of the
+    /// half-open cross-axis `range` (`start..end`) that lies within the
+    /// bounding union, clamped to `0.0..=1.0`; the inverse of
+    /// [`Self::project_fraction_in_range`]. Returns `None` when `range` does
+    /// not overlap the union.
+    pub fn cross_fraction_in_range(
+        &self,
+        edge: DisplayEdge,
+        point: (i32, i32),
+        range: (i32, i32),
+    ) -> Option<f64> {
+        let (cross_start, cross_length) = self.cross_range_overlap(edge, range)?;
+        let offset = f64::from(edge.cross_coordinate(point)) - f64::from(cross_start);
+        Some((offset / f64::from(cross_length)).clamp(0.0, 1.0))
+    }
+
+    /// Returns the start and non-zero length of `range` intersected with the
+    /// bounding union's cross-axis extent on `edge`.
+    fn cross_range_overlap(&self, edge: DisplayEdge, range: (i32, i32)) -> Option<(i32, u32)> {
+        let (union_start, union_end) = self.bounds()?.cross_range(edge);
+        let start = range.0.max(union_start);
+        let end = range.1.min(union_end);
+        if start >= end {
+            return None;
+        }
+        // Every positive difference between two i32 values fits u32.
+        Some((start, (i64::from(end) - i64::from(start)) as u32))
+    }
+
+    fn project_fraction_over(
+        &self,
+        edge: DisplayEdge,
+        fraction: f64,
+        cross_start: i32,
+        cross_length: u32,
+    ) -> Option<(i32, i32)> {
+        if !fraction.is_finite() {
+            return None;
+        }
         let fraction = fraction.clamp(0.0, 1.0);
         let offset = if fraction == 1.0 {
             cross_length - 1
@@ -833,5 +886,105 @@ mod tests {
         assert_eq!(segment.point_at(-10), Some((9, -10)));
         assert_eq!(segment.point_at(9), Some((9, 9)));
         assert_eq!(segment.point_at(10), None);
+    }
+
+    /// An external display with a peer beside it and a laptop hanging below,
+    /// so the union is taller than the display that faces the peer.
+    const STACKED_RECTS: [(i32, i32, u32, u32); 2] = [
+        (0, 0, 1600, 900),      // external, peer to its right
+        (-320, 900, 1280, 800), // laptop below
+    ];
+
+    #[test]
+    fn cross_range_measures_fractions_over_the_facing_display() {
+        let layout = DisplayLayout::new(STACKED_RECTS);
+        let external = (0, 900);
+
+        // Leaving: y = 450 is the middle of the external display, not of the
+        // 1700-high union.
+        assert_eq!(
+            layout.cross_fraction_in_range(DisplayEdge::Right, (1599, 450), external),
+            Some(0.5)
+        );
+        assert_eq!(
+            layout.cross_fraction_in_range(DisplayEdge::Right, (1599, 450), (i32::MIN, i32::MAX)),
+            Some(450.0 / 1700.0)
+        );
+
+        // Entering: the same fraction lands back at y = 450 instead of 850.
+        assert_eq!(
+            layout.project_fraction_in_range(DisplayEdge::Right, 0.5, external),
+            Some((1599, 450))
+        );
+        assert_eq!(
+            layout.project_fraction(DisplayEdge::Right, 0.5),
+            Some((1599, 850))
+        );
+        assert_eq!(
+            layout.project_fraction_in_range(DisplayEdge::Right, 1.0, external),
+            Some((1599, 899))
+        );
+    }
+
+    #[test]
+    fn cross_range_is_clipped_to_the_layout_or_rejected() {
+        let layout = DisplayLayout::new(STACKED_RECTS);
+
+        // A range reaching past the union is intersected with it.
+        assert_eq!(
+            layout.project_fraction_in_range(DisplayEdge::Right, 0.5, (-500, 900)),
+            Some((1599, 450))
+        );
+        assert_eq!(
+            layout.project_fraction_in_range(DisplayEdge::Right, 0.5, (i32::MIN, i32::MAX)),
+            layout.project_fraction(DisplayEdge::Right, 0.5)
+        );
+
+        // A range outside the layout, or an empty one, is not applicable;
+        // callers then use the union.
+        for range in [(2000, 3000), (-900, 0), (900, 900), (900, 0)] {
+            assert_eq!(
+                layout.project_fraction_in_range(DisplayEdge::Right, 0.5, range),
+                None
+            );
+            assert_eq!(
+                layout.cross_fraction_in_range(DisplayEdge::Right, (1599, 450), range),
+                None
+            );
+        }
+        assert_eq!(
+            layout.project_fraction_in_range(DisplayEdge::Right, f64::NAN, (0, 900)),
+            None
+        );
+    }
+
+    #[test]
+    fn cross_range_applies_to_the_x_axis_on_top_and_bottom_edges() {
+        let layout = DisplayLayout::new(STACKED_RECTS);
+        let laptop = (-320, 960);
+
+        assert_eq!(
+            layout.cross_fraction_in_range(DisplayEdge::Bottom, (320, 1699), laptop),
+            Some(0.5)
+        );
+        assert_eq!(
+            layout.project_fraction_in_range(DisplayEdge::Bottom, 0.5, laptop),
+            Some((320, 1699))
+        );
+        assert_eq!(
+            layout.project_fraction(DisplayEdge::Bottom, 0.5),
+            Some((640, 1699))
+        );
+
+        // The projected point still follows the real contour: the top edge of
+        // the external display is at y = 0, the laptop's at y = 900.
+        assert_eq!(
+            layout.project_fraction_in_range(DisplayEdge::Top, 0.0, (0, 1600)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            layout.project_fraction(DisplayEdge::Top, 0.0),
+            Some((-320, 900))
+        );
     }
 }

@@ -41,6 +41,7 @@ impl ClientManager {
             command_as_ctrl: config_client.command_as_ctrl,
             require_crossing_modifier: config_client.require_crossing_modifier,
             crossing_modifier: config_client.crossing_modifier,
+            cross_axis_range: config_client.cross_axis_range,
         };
         let state = ClientState {
             active: config_client.active,
@@ -421,6 +422,24 @@ impl ClientManager {
             })
     }
 
+    pub(crate) fn cross_axis_range(&self, handle: ClientHandle) -> Option<(i32, i32)> {
+        self.clients
+            .borrow()
+            .get(handle as usize)
+            .and_then(|(config, _)| config.cross_axis_range)
+    }
+
+    /// Configured cross-axis ranges of the active clients, keyed by position.
+    /// Activation keeps at most one active client per position.
+    pub(crate) fn active_cross_axis_ranges(&self) -> HashMap<Position, (i32, i32)> {
+        self.clients
+            .borrow()
+            .iter()
+            .filter(|(_, (_, s))| s.active)
+            .filter_map(|(_, (c, _))| Some((c.pos, c.cross_axis_range?)))
+            .collect()
+    }
+
     pub(crate) fn get_mode(&self, handle: ClientHandle) -> ConnectionMode {
         self.clients
             .borrow()
@@ -664,6 +683,7 @@ mod tests {
             command_as_ctrl: false,
             require_crossing_modifier: false,
             crossing_modifier: CrossingModifier::default(),
+            cross_axis_range: None,
         });
         (cm, handle)
     }
@@ -791,5 +811,21 @@ mod tests {
         assert!(!cm.set_require_crossing_modifier(h, true));
         assert!(cm.set_require_crossing_modifier(h, false));
         assert_eq!(cm.required_crossing_modifier(h), None);
+    }
+
+    #[test]
+    fn cross_axis_ranges_are_published_only_for_active_clients() {
+        let (cm, h) = manager_with_ips(&[]);
+        let (mut config, _) = cm.get_state(h).expect("client");
+        config.cross_axis_range = Some((0, 900));
+        cm.set_config(h, config);
+        assert_eq!(cm.cross_axis_range(h), Some((0, 900)));
+        assert!(cm.active_cross_axis_ranges().is_empty());
+
+        assert!(cm.activate_client(h));
+        assert_eq!(
+            cm.active_cross_axis_ranges(),
+            HashMap::from([(Position::default(), (0, 900))])
+        );
     }
 }

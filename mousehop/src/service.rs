@@ -706,6 +706,7 @@ impl Service {
                 command_as_ctrl: c.command_as_ctrl,
                 require_crossing_modifier: c.require_crossing_modifier,
                 crossing_modifier: c.crossing_modifier,
+                cross_axis_range: c.cross_axis_range,
             })
             .collect();
         self.config.set_clients(clients);
@@ -1206,7 +1207,7 @@ impl Service {
         let handle = Self::ENTER_HANDLE_BEGIN + self.next_trigger_handle;
         self.next_trigger_handle += 1;
         self.capture
-            .create(handle, pos, CaptureType::EnterOnly, false, None);
+            .create(handle, pos, CaptureType::EnterOnly, false, None, None);
         self.incoming_conns.insert(addr);
         self.incoming_conn_info.insert(
             handle,
@@ -1335,6 +1336,7 @@ impl Service {
         log::debug!("deactivating client {handle}");
         if self.client_manager.deactivate_client(handle) {
             self.capture.destroy(handle);
+            self.sync_cross_axis_ranges();
             self.broadcast_client(handle);
             log::info!("deactivated client {handle}");
         }
@@ -1362,13 +1364,16 @@ impl Service {
             /* notify capture and frontends */
             let command_as_ctrl = self.client_manager.command_as_ctrl(handle);
             let crossing_modifier = self.client_manager.required_crossing_modifier(handle);
+            let cross_axis_range = self.client_manager.cross_axis_range(handle);
             self.capture.create(
                 handle,
                 pos,
                 CaptureType::Default,
                 command_as_ctrl,
                 crossing_modifier,
+                cross_axis_range,
             );
+            self.sync_cross_axis_ranges();
             self.broadcast_client(handle);
             log::info!("activated client {handle} ({pos})");
         }
@@ -1395,8 +1400,16 @@ impl Service {
             .unwrap_or(false)
         {
             self.capture.destroy(handle);
+            self.sync_cross_axis_ranges();
         }
         self.notify_frontend(FrontendEvent::Deleted(handle));
+    }
+
+    /// Hand the active clients' cross-axis ranges to the receive side, which
+    /// applies them to cursors entering on the matching edge.
+    fn sync_cross_axis_ranges(&self) {
+        self.emulation
+            .set_cross_axis_ranges(self.client_manager.active_cross_axis_ranges());
     }
 
     fn update_fix_ips(&mut self, handle: ClientHandle, fix_ips: Vec<IpAddr>) {
