@@ -442,6 +442,9 @@ command_as_ctrl = true
 # optional: cross this edge only while either Control key is held
 require_crossing_modifier = true
 crossing_modifier = "control"
+# optional: measure crossings over y 0..900 of this host only
+# (an x range for top/bottom clients), see below
+cross_axis_range = [0, 900]
 ```
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
@@ -473,6 +476,53 @@ Choose Control, Alt/Option, Shift, or Super/Command/Windows in the GUI. The
 equivalent `[[clients]]` settings are `require_crossing_modifier = true` and
 `crossing_modifier = "control"`, `"alt"`, `"shift"`, or `"super"`. The
 default is off, so existing clients retain automatic edge crossing.
+
+### Cross-axis range for stacked displays
+
+When the cursor crosses to a peer, it keeps its relative position along the
+edge: the height for `left`/`right` clients, the width for `top`/`bottom`
+clients. That fraction is measured over the bounding box of all of this host's
+displays. If only some of them face the peer, for example an external monitor
+with the peer to its right and a laptop below it, the box is taller than the
+edge you cross and the cursor lands at the wrong height in both directions.
+
+Set `cross_axis_range = [start, end]` on that `[[clients]]` entry to measure the
+edge over `start..end` instead. The values are this host's global logical
+display coordinates: a y range for `left`/`right` clients, an x range for
+`top`/`bottom` clients, with `end` greater than `start` (exclusive: for a display
+at y with height h, use `[y, y + h]`). For a 1600x900
+external display at (0, 0) with the peer on its right, and a laptop below it at
+(-320, 900):
+
+```toml
+[[clients]]
+position = "right"
+hostname = "iridium"
+cross_axis_range = [0, 900]
+```
+
+The range applies when the cursor leaves for that client and when a cursor
+enters this host on the same edge, and it is clipped to the current display
+layout. If it no longer overlaps the displays' bounding box, for example after
+unplugging the monitor, the whole layout is used again. Without the key,
+behavior is unchanged. A crossing from a part of the edge outside the range
+(the laptop's right side in the example) is clamped to the nearest end of the
+range, so it lands at the bottom of the peer, and a cursor coming back never
+lands on that part. Changing the client's position keeps the numbers and reads
+them on the new edge's axis, so update the range with it. The setting is config-file only and applies while the client is
+active; a range with `end` not greater than `start` is ignored with a warning.
+
+Leaving honors the range on the macOS, input-capture portal and layer-shell
+capture backends, which report the crossing position. Entering honors it on the
+macOS, X11 and wlroots emulation backends. On Windows, which reports only the
+size of the virtual screen, the range is counted from the virtual screen's
+top-left corner.
+
+The peer does not learn this host's range and still models its cursor over this
+host's whole layout. If that peer enables the wall-press release
+(`release_threshold_px`, off by default), it can release too early or too late
+while its cursor is on this host, and after its release bind the cursor can
+reappear on that peer at the wrong point along the edge.
 
 ### Multi-homed peers (interfaces, latency, locking)
 

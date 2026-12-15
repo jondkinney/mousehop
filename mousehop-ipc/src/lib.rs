@@ -395,6 +395,13 @@ pub struct ClientConfig {
     /// user's selection.
     #[serde(default)]
     pub crossing_modifier: CrossingModifier,
+    /// Optional half-open `(start, end)` range in this host's global display
+    /// coordinates along the edge facing this client: y for left/right, x for
+    /// top/bottom. While it overlaps the display layout, crossing fractions
+    /// to and from this client are measured over it instead of the bounding
+    /// union of all displays. `None` keeps the union.
+    #[serde(default)]
+    pub cross_axis_range: Option<(i32, i32)>,
 }
 
 impl Default for ClientConfig {
@@ -411,6 +418,7 @@ impl Default for ClientConfig {
             command_as_ctrl: false,
             require_crossing_modifier: false,
             crossing_modifier: CrossingModifier::default(),
+            cross_axis_range: None,
         }
     }
 }
@@ -1005,5 +1013,21 @@ mod tests {
         let decoded: ClientConfig = serde_json::from_str(&json).unwrap();
         assert!(decoded.require_crossing_modifier);
         assert_eq!(decoded.crossing_modifier, CrossingModifier::Super);
+    }
+
+    #[test]
+    fn client_config_cross_axis_range_defaults_to_none_and_round_trips() {
+        let json =
+            r#"{"hostname": null, "fix_ips": [], "port": 4252, "pos": "right", "cmd": null}"#;
+        let legacy: ClientConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(legacy.cross_axis_range, None);
+
+        let cfg = ClientConfig {
+            cross_axis_range: Some((0, 900)),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: ClientConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.cross_axis_range, Some((0, 900)));
     }
 }
