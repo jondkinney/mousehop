@@ -39,9 +39,10 @@ use tokio_util::sync::CancellationToken;
 
 use futures_core::Stream;
 
+use crate::edge_insets::EdgeInsetSettings;
 use input_event::{
     CrossingModifier, Event,
-    display::{DisplayEdge, DisplayLayout, EdgeSegment},
+    display::{DisplayEdge, DisplayLayout, EdgeInsets, EdgeSegment},
 };
 
 use crate::{CaptureEvent, normalize_cursor_in_layout};
@@ -81,6 +82,9 @@ pub struct LibeiInputCapture {
     notify_capture: Sender<LibeiNotifyEvent>,
     release_capture: Sender<ReleaseRequest>,
     display_layout: Arc<Mutex<Option<DisplayLayout>>>,
+    /// The sides every barrier stays clear of. The portal's zones carry no
+    /// names and it reports no panels, so only the user's global sides apply.
+    edge_insets: Arc<Mutex<EdgeInsets>>,
     cancellation_token: CancellationToken,
     terminated: bool,
 }
@@ -205,13 +209,14 @@ fn select_barriers(
     layout: &DisplayLayout,
     clients: &[Position],
     next_barrier_id: &mut NonZeroU32,
+    insets: EdgeInsets,
 ) -> (Vec<ICBarrier>, HashMap<BarrierID, Position>) {
     let mut pos_for_barrier = HashMap::new();
     let mut barriers: Vec<ICBarrier> = vec![];
 
     for pos in clients {
         let mut client_barriers = layout
-            .exposed_segments(display_edge(*pos))
+            .open_segments(display_edge(*pos), |_| insets)
             .into_iter()
             // A barrier must contain more than one point. Transient 1x1
             // wl_output fallbacks occur while Hyprland is enumerating a
@@ -237,6 +242,7 @@ async fn update_barriers(
     session: &Session<InputCapture>,
     active_clients: &[Position],
     shared_layout: &Mutex<Option<DisplayLayout>>,
+    edge_insets: &Mutex<EdgeInsets>,
     next_barrier_id: &mut NonZeroU32,
 ) -> Result<BarrierConfiguration, ashpd::Error> {
     let zones = input_capture
@@ -255,7 +261,8 @@ async fn update_barriers(
     // Keep IDs unique across replacements. Activated is an asynchronous portal
     // signal; a delayed activation from the previous barrier generation must
     // not alias an ID in the current map.
-    let (barriers, id_map) = select_barriers(&layout, active_clients, next_barrier_id);
+    let insets = *edge_insets.lock().expect("edge insets mutex poisoned");
+    let (barriers, id_map) = select_barriers(&layout, active_clients, next_barrier_id, insets);
     log::debug!("barriers: {barriers:?}");
     log::debug!("client for barrier id: {id_map:?}");
 
@@ -283,6 +290,7 @@ async fn configure_barriers(
     session: &Session<InputCapture>,
     active_clients: &[Position],
     display_layout: &Mutex<Option<DisplayLayout>>,
+    edge_insets: &Mutex<EdgeInsets>,
     next_barrier_id: &mut NonZeroU32,
 ) -> Result<BarrierConfiguration, CaptureError> {
     let configuration = update_barriers(
@@ -290,6 +298,7 @@ async fn configure_barriers(
         session,
         active_clients,
         display_layout,
+        edge_insets,
         next_barrier_id,
     )
     .await?;
@@ -410,6 +419,7 @@ impl LibeiInputCapture {
         let (notify_capture, notify_rx) = mpsc::channel(1);
         let (release_capture, release_rx) = mpsc::channel(1);
         let display_layout = Arc::new(Mutex::new(None));
+        let edge_insets = Arc::new(Mutex::new(EdgeInsets::ZERO));
 
         let cancellation_token = CancellationToken::new();
 
@@ -420,6 +430,7 @@ impl LibeiInputCapture {
             first_session,
             event_tx,
             display_layout.clone(),
+            edge_insets.clone(),
             cancellation_token.clone(),
         );
         let capture_task = tokio::task::spawn_local(capture);
@@ -431,6 +442,7 @@ impl LibeiInputCapture {
             notify_capture,
             release_capture,
             display_layout,
+            edge_insets,
             cancellation_token,
             terminated: false,
         };
@@ -439,6 +451,8 @@ impl LibeiInputCapture {
     }
 }
 
+// The task's whole inheritance from the backend; see do_capture_session.
+#[allow(clippy::too_many_arguments)]
 async fn do_capture(
     input_capture: *const InputCapture,
     mut capture_event: Receiver<LibeiNotifyEvent>,
@@ -446,6 +460,7 @@ async fn do_capture(
     session: Option<(Session<InputCapture>, BitFlags<Capabilities>)>,
     event_tx: Sender<(Position, CaptureEvent)>,
     display_layout: Arc<Mutex<Option<DisplayLayout>>>,
+    edge_insets: Arc<Mutex<EdgeInsets>>,
     cancellation_token: CancellationToken,
 ) -> Result<(), CaptureError> {
     let mut session = session.map(|s| s.0);
@@ -520,6 +535,7 @@ async fn do_capture(
             &event_tx,
             &mut active_clients,
             &display_layout,
+            &edge_insets,
             &mut next_barrier_id,
             &mut release_capture,
             &mut capture_event,
@@ -555,6 +571,7 @@ async fn do_capture_session<Z>(
     event_tx: &Sender<(Position, CaptureEvent)>,
     active_clients: &mut Vec<Position>,
     display_layout: &Mutex<Option<DisplayLayout>>,
+    edge_insets: &Mutex<EdgeInsets>,
     next_barrier_id: &mut NonZeroU32,
     release_capture: &mut Receiver<ReleaseRequest>,
     capture_event: &mut Receiver<LibeiNotifyEvent>,
@@ -576,6 +593,7 @@ where
         session,
         active_clients,
         display_layout,
+        edge_insets,
         next_barrier_id,
     )
     .await?;
@@ -740,6 +758,7 @@ where
                         session,
                         active_clients,
                         display_layout,
+                        edge_insets,
                         next_barrier_id,
                     ).await?;
                 }
@@ -770,6 +789,7 @@ where
                         session,
                         active_clients,
                         display_layout,
+                        edge_insets,
                         next_barrier_id,
                     ).await?;
                 }
@@ -1008,6 +1028,18 @@ impl MousehopInputCapture for LibeiInputCapture {
             .map_err(|_| CaptureError::CaptureUpdatesClosed)
     }
 
+    fn set_edge_insets(&mut self, settings: EdgeInsetSettings) {
+        if !settings.displays.is_empty() {
+            log::warn!(
+                "per-display edge insets need display names, which the input-capture portal's \
+                 zones do not carry; using only the sides set for every display"
+            );
+        }
+        // The portal reports no panels, so there is nothing detected to keep.
+        let insets = settings.resolve(None, EdgeInsets::ZERO);
+        *self.edge_insets.lock().expect("edge insets mutex poisoned") = insets;
+    }
+
     async fn set_crossing_modifier(
         &mut self,
         _pos: Position,
@@ -1157,7 +1189,8 @@ mod tests {
             Position::Bottom,
         ];
         let mut next_barrier_id = NonZeroU32::new(1).expect("non-zero id");
-        let (barriers, positions_by_id) = select_barriers(&layout, &clients, &mut next_barrier_id);
+        let (barriers, positions_by_id) =
+            select_barriers(&layout, &clients, &mut next_barrier_id, EdgeInsets::ZERO);
 
         assert_eq!(
             barriers
@@ -1226,8 +1259,32 @@ mod tests {
                 Position::Bottom,
             ],
             &mut next_barrier_id,
+            EdgeInsets::ZERO,
         );
         assert!(barriers.is_empty());
+    }
+
+    #[test]
+    fn portal_barriers_stay_clear_of_the_global_insets() {
+        let layout = portal_display_layout_from_rects([(0, 0, 3072, 1728)]);
+        let mut next_barrier_id = NonZeroU32::new(1).expect("non-zero id");
+        let insets = EdgeInsets {
+            top: 32,
+            ..EdgeInsets::ZERO
+        };
+        let (barriers, _) = select_barriers(
+            &layout,
+            &[Position::Right, Position::Top],
+            &mut next_barrier_id,
+            insets,
+        );
+        assert_eq!(
+            barriers
+                .iter()
+                .map(|barrier| barrier.position)
+                .collect::<Vec<_>>(),
+            vec![(3072, 32, 3072, 1727), (0, 0, 3071, 0)]
+        );
     }
 
     #[test]
@@ -1235,8 +1292,18 @@ mod tests {
         let layout = DisplayLayout::new([(0, 0, 1920, 1080)]);
         let mut next_barrier_id = NonZeroU32::new(1).expect("non-zero id");
 
-        let (first, _) = select_barriers(&layout, &[Position::Right], &mut next_barrier_id);
-        let (second, _) = select_barriers(&layout, &[Position::Right], &mut next_barrier_id);
+        let (first, _) = select_barriers(
+            &layout,
+            &[Position::Right],
+            &mut next_barrier_id,
+            EdgeInsets::ZERO,
+        );
+        let (second, _) = select_barriers(
+            &layout,
+            &[Position::Right],
+            &mut next_barrier_id,
+            EdgeInsets::ZERO,
+        );
 
         assert_eq!(first.len(), 1);
         assert_eq!(second.len(), 1);

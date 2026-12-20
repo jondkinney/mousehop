@@ -69,11 +69,15 @@ use wayland_client::{
 
 use input_event::{
     CrossingModifier, Event, KeyboardEvent, PointerEvent,
-    display::{DisplayEdge, DisplayLayout, EdgeSegment},
+    display::{DisplayEdge, DisplayLayout, EdgeInsets, EdgeSegment},
     scancode,
 };
 
-use crate::{CaptureError, CaptureEvent, normalize_cursor_in_layout};
+use crate::{
+    CaptureError, CaptureEvent,
+    edge_insets::{EdgeInsetSettings, parse_hyprland_reserved},
+    normalize_cursor_in_layout,
+};
 
 use super::{
     Capture, Position,
@@ -126,6 +130,9 @@ struct OutputInfo {
 
 struct State {
     active_positions: HashSet<Position>,
+    /// How the edge surfaces stay clear of the host's panels; read whenever
+    /// they are laid out.
+    edge_insets: EdgeInsetSettings,
     /// Optional per-edge modifier preflight. An absent entry preserves the
     /// historical immediate-grab path without adding an edge check.
     crossing_modifiers: HashMap<Position, CrossingModifier>,
@@ -361,37 +368,49 @@ fn lost_active_seat_device(
 
 fn get_output_configuration(state: &State, pos: Position) -> Vec<(Output, EdgeSegment)> {
     let layout = output_layout(&state.outputs);
-    let reserved = hyprland_reserved();
+    let detected = if state.edge_insets.detect {
+        hyprland_reserved()
+    } else {
+        HashMap::new()
+    };
+    let output_name = |index: usize| {
+        state
+            .outputs
+            .get(index)
+            .and_then(|output| output.info.as_ref())
+            .map(|info| info.name.as_str())
+    };
     layout
-        .exposed_segments(display_edge(pos))
+        .open_segments(display_edge(pos), |index| {
+            let name = output_name(index);
+            let found = name
+                .and_then(|name| detected.get(name))
+                .copied()
+                .unwrap_or_default();
+            let insets = state.edge_insets.resolve(name, found);
+            if !insets.is_zero() {
+                log::debug!(
+                    "edge insets for {}: {insets:?} (detected {found:?})",
+                    name.unwrap_or("unknown output")
+                );
+            }
+            insets
+        })
         .into_iter()
         .filter_map(|segment| {
-            let output = state.outputs.get(segment.rect_index).cloned()?;
-            let segment = match output.info.as_ref() {
-                Some(info) => reserved.get(&info.name).map_or(segment, |reserved| {
-                    trim_segment(segment, info.position, info.size, *reserved)
-                }),
-                None => segment,
-            };
-            (!segment.is_empty()).then_some((output, segment))
+            state
+                .outputs
+                .get(segment.rect_index)
+                .cloned()
+                .map(|output| (output, segment))
         })
         .collect()
-}
-
-/// The space panels hold along each side of an output, in logical pixels:
-/// Hyprland's `reserved` for a monitor (left, top, right, bottom).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Reserved {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
 }
 
 /// Each output's reserved area, by output name, or nothing off Hyprland.
 /// Read whenever the edge surfaces are laid out (a client added, outputs
 /// changed); Hyprland announces no event when a panel's reservation changes.
-fn hyprland_reserved() -> HashMap<String, Reserved> {
+fn hyprland_reserved() -> HashMap<String, EdgeInsets> {
     if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
         return HashMap::new();
     }
@@ -410,64 +429,6 @@ fn hyprland_reserved() -> HashMap<String, Reserved> {
             log::debug!("could not run hyprctl: {e}");
             HashMap::new()
         }
-    }
-}
-
-fn parse_hyprland_reserved(json: &str) -> HashMap<String, Reserved> {
-    let Ok(serde_json::Value::Array(monitors)) = serde_json::from_str(json) else {
-        return HashMap::new();
-    };
-    monitors
-        .iter()
-        .filter_map(|monitor| {
-            let name = monitor.get("name")?.as_str()?;
-            let sides = monitor.get("reserved")?.as_array()?;
-            let side = |i: usize| {
-                sides
-                    .get(i)
-                    .and_then(serde_json::Value::as_i64)
-                    .and_then(|v| i32::try_from(v).ok())
-                    .unwrap_or(0)
-                    .max(0)
-            };
-            Some((
-                name.to_owned(),
-                Reserved {
-                    left: side(0),
-                    top: side(1),
-                    right: side(2),
-                    bottom: side(3),
-                },
-            ))
-        })
-        .collect()
-}
-
-/// Shortens an edge so it stays clear of panels across its ends: a bar along
-/// the top or bottom of an output takes the top or bottom of its left and
-/// right edges, and a side panel the ends of its top and bottom edges, so a
-/// click thrown into the corner reaches the panel instead of starting a
-/// crossing. An edge a panel runs along is left whole.
-fn trim_segment(
-    segment: EdgeSegment,
-    output_pos: (i32, i32),
-    output_size: (i32, i32),
-    reserved: Reserved,
-) -> EdgeSegment {
-    let (low, high) = match segment.edge {
-        DisplayEdge::Left | DisplayEdge::Right => (
-            output_pos.1 + reserved.top,
-            output_pos.1 + output_size.1 - reserved.bottom,
-        ),
-        DisplayEdge::Top | DisplayEdge::Bottom => (
-            output_pos.0 + reserved.left,
-            output_pos.0 + output_size.0 - reserved.right,
-        ),
-    };
-    EdgeSegment {
-        start: segment.start.max(low),
-        end: segment.end.min(high),
-        ..segment
     }
 }
 
@@ -531,6 +492,7 @@ impl LayerShellInputCapture {
 
         let mut state = State {
             active_positions: Default::default(),
+            edge_insets: EdgeInsetSettings::default(),
             crossing_modifiers: Default::default(),
             pointer: None,
             keyboard: None,
@@ -974,6 +936,21 @@ impl Inner {
 
 #[async_trait]
 impl Capture for LayerShellInputCapture {
+    fn set_edge_insets(&mut self, settings: EdgeInsetSettings) {
+        let inner = self.0.get_mut();
+        if inner.state.edge_insets == settings {
+            return;
+        }
+        inner.state.edge_insets = settings;
+        // Normally set before any edge exists; lay out live edges again.
+        if !inner.state.active_windows.is_empty() {
+            inner.state.update_windows();
+            if let Err(e) = inner.flush_events() {
+                log::warn!("failed to flush relaid edges: {e}");
+            }
+        }
+    }
+
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
         self.add_client(pos);
         let inner = self.0.get_mut();
@@ -1646,13 +1623,11 @@ delegate_noop!(State: ignore ZwpLockedPointerV1);
 #[cfg(test)]
 mod tests {
     use super::{
-        AbsoluteWarp, Reserved, absolute_warp_target, crossing_preflight_allows,
+        AbsoluteWarp, absolute_warp_target, crossing_preflight_allows,
         deleting_position_interrupts_focus, held_modifiers_on_enter, lost_active_seat_device,
-        modifier_mask_for_keys, parse_hyprland_reserved, screen_to_surface,
-        surface_leave_matches_focus, trim_segment,
+        modifier_mask_for_keys, screen_to_surface, surface_leave_matches_focus,
     };
     use crate::Position;
-    use input_event::display::{DisplayEdge, EdgeSegment};
     use input_event::scancode::Linux::{
         KeyA, KeyCapsLock, KeyLeftAlt, KeyLeftMeta, KeyLeftShift, KeyNumlock, KeyRightCtrl,
         KeyRightShift, KeyScrollLock,
@@ -1663,94 +1638,6 @@ mod tests {
         keys.iter()
             .flat_map(|key| (*key as u32).to_ne_bytes())
             .collect()
-    }
-
-    fn segment(edge: DisplayEdge, start: i32, end: i32) -> EdgeSegment {
-        EdgeSegment {
-            edge,
-            rect_index: 0,
-            start,
-            end,
-            coordinate: 0,
-        }
-    }
-
-    #[test]
-    fn hyprland_reserved_areas_are_read_by_output_name() {
-        let json = r#"[
-            {"name": "DP-5", "reserved": [0, 26, 0, 0]},
-            {"name": "DP-6", "reserved": [10, 0, 0, 40]},
-            {"name": "broken"}
-        ]"#;
-        let reserved = parse_hyprland_reserved(json);
-        assert_eq!(reserved.len(), 2);
-        assert_eq!(
-            reserved["DP-5"],
-            Reserved {
-                left: 0,
-                top: 26,
-                right: 0,
-                bottom: 0
-            }
-        );
-        assert_eq!(reserved["DP-6"].bottom, 40);
-        assert!(parse_hyprland_reserved("not json").is_empty());
-    }
-
-    #[test]
-    fn a_top_bar_takes_the_top_of_the_side_edges_only() {
-        let bar = Reserved {
-            top: 26,
-            ..Reserved::default()
-        };
-        let output = ((0, 0), (3072, 1728));
-        let right = trim_segment(
-            segment(DisplayEdge::Right, 0, 1728),
-            output.0,
-            output.1,
-            bar,
-        );
-        assert_eq!((right.start, right.end), (26, 1728));
-        let top = trim_segment(segment(DisplayEdge::Top, 0, 3072), output.0, output.1, bar);
-        assert_eq!(
-            (top.start, top.end),
-            (0, 3072),
-            "the edge the bar runs along stays whole"
-        );
-    }
-
-    #[test]
-    fn panels_trim_in_layout_coordinates_and_can_empty_a_segment() {
-        let panels = Reserved {
-            left: 40,
-            top: 0,
-            right: 0,
-            bottom: 30,
-        };
-        // An output placed below another, at (836, 1728).
-        let output = ((836, 1728), (1280, 360));
-        let left = trim_segment(
-            segment(DisplayEdge::Left, 1728, 2088),
-            output.0,
-            output.1,
-            panels,
-        );
-        assert_eq!((left.start, left.end), (1728, 2058));
-        let bottom = trim_segment(
-            segment(DisplayEdge::Bottom, 836, 2116),
-            output.0,
-            output.1,
-            panels,
-        );
-        assert_eq!((bottom.start, bottom.end), (876, 2116));
-        // A piece of edge that lies wholly beside a panel is gone.
-        let covered = trim_segment(
-            segment(DisplayEdge::Right, 2060, 2088),
-            output.0,
-            output.1,
-            panels,
-        );
-        assert!(covered.is_empty());
     }
 
     #[test]

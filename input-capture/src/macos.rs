@@ -1,15 +1,23 @@
 use super::{
     Capture, CaptureError, CaptureEvent, HostInputState, Position,
-    error::MacosCaptureCreationError, normalize_cursor_in_layout,
+    edge_insets::{EdgeInsetSettings, menu_bar_insets},
+    error::MacosCaptureCreationError,
+    normalize_cursor_in_layout,
 };
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
     base::{CFRelease, TCFType, kCFAllocatorDefault},
     date::CFTimeInterval,
+    dictionary::CFDictionary,
     number::{CFBooleanRef, kCFBooleanTrue},
     runloop::{CFRunLoop, CFRunLoopSource, CFRunLoopSourceRef, kCFRunLoopCommonModes},
     string::{CFStringCreateWithCString, CFStringRef, kCFStringEncodingUTF8},
+};
+use core_foundation_sys::{
+    array::{CFArrayGetCount, CFArrayGetValueAtIndex},
+    dictionary::{CFDictionaryGetValue, CFDictionaryRef},
+    number::{CFNumberGetValue, CFNumberRef, kCFNumberSInt32Type},
 };
 use core_graphics::{
     base::{CGError, CGFloat, kCGErrorSuccess},
@@ -19,12 +27,17 @@ use core_graphics::{
         CGEventTapPlacement, CGEventTapProxy, CGEventType, CallbackResult, EventField,
     },
     event_source::{CGEventSource, CGEventSourceStateID},
+    geometry::CGRect,
+    window::{
+        copy_window_info, kCGNullWindowID, kCGWindowBounds, kCGWindowLayer,
+        kCGWindowListOptionOnScreenOnly,
+    },
 };
 use futures_core::Stream;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CrossingModifier, Event, KeyboardEvent,
     MACOS_KEEP_AWAKE_EVENT_TAG, PointerEvent,
-    display::{DisplayEdge, DisplayLayout},
+    display::{DisplayEdge, DisplayLayout, EdgeInsets},
     scancode,
 };
 use keycode::{KeyMap, KeyMapping};
@@ -62,36 +75,111 @@ fn display_edge(position: Position) -> DisplayEdge {
 }
 
 /// Build the Quartz display layout in the integer logical-point coordinate
-/// space used by cursor events. Floor/ceil retain an entire display if macOS
-/// ever reports fractional bounds while keeping contour operations exact.
+/// space used by cursor events. A display's input index is its place in
+/// `ids`; one with unusable bounds keeps its index as an empty rectangle,
+/// which the layout leaves out.
 fn display_layout_from_ids(ids: impl IntoIterator<Item = u32>) -> DisplayLayout {
-    DisplayLayout::new(ids.into_iter().filter_map(|id| {
-        let bounds = CGDisplay::new(id).bounds();
-        let left = bounds.origin.x.floor();
-        let top = bounds.origin.y.floor();
-        let right = (bounds.origin.x + bounds.size.width).ceil();
-        let bottom = (bounds.origin.y + bounds.size.height).ceil();
-        if !left.is_finite()
-            || !top.is_finite()
-            || !right.is_finite()
-            || !bottom.is_finite()
-            || left < f64::from(i32::MIN)
-            || top < f64::from(i32::MIN)
-            || right > f64::from(i32::MAX)
-            || bottom > f64::from(i32::MAX)
-        {
-            return None;
-        }
-        let x = left as i32;
-        let y = top as i32;
-        let width = u32::try_from((right - left) as i64).ok()?;
-        let height = u32::try_from((bottom - top) as i64).ok()?;
-        Some((x, y, width, height))
-    }))
+    DisplayLayout::new(
+        ids.into_iter()
+            .map(|id| display_rectangle(id).unwrap_or_default()),
+    )
+}
+
+/// A display's bounds as `(x, y, width, height)`. Floor/ceil retain an
+/// entire display if macOS ever reports fractional bounds while keeping
+/// contour operations exact.
+fn display_rectangle(id: u32) -> Option<(i32, i32, u32, u32)> {
+    let bounds = CGDisplay::new(id).bounds();
+    let left = bounds.origin.x.floor();
+    let top = bounds.origin.y.floor();
+    let right = (bounds.origin.x + bounds.size.width).ceil();
+    let bottom = (bounds.origin.y + bounds.size.height).ceil();
+    if !left.is_finite()
+        || !top.is_finite()
+        || !right.is_finite()
+        || !bottom.is_finite()
+        || left < f64::from(i32::MIN)
+        || top < f64::from(i32::MIN)
+        || right > f64::from(i32::MAX)
+        || bottom > f64::from(i32::MAX)
+    {
+        return None;
+    }
+    let x = left as i32;
+    let y = top as i32;
+    let width = u32::try_from((right - left) as i64).ok()?;
+    let height = u32::try_from((bottom - top) as i64).ok()?;
+    Some((x, y, width, height))
 }
 
 fn query_display_layout() -> Result<DisplayLayout, CGError> {
     CGDisplay::active_displays().map(display_layout_from_ids)
+}
+
+/// `kCGMainMenuWindowLevel`: the window level WindowServer draws menu bars at.
+const MAIN_MENU_WINDOW_LEVEL: i32 = 24;
+
+/// Bounds of the on-screen windows at the main-menu level (the menu bar of
+/// each display that shows one) as `(x, y, width, height)` in global display
+/// points. Window layers and bounds need no Screen Recording permission,
+/// unlike window titles. A hidden menu bar (auto-hide, a full-screen space)
+/// is not on screen and is not listed.
+fn menu_bar_windows() -> Vec<(f64, f64, f64, f64)> {
+    let Some(windows) = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID) else {
+        return Vec::new();
+    };
+    let array = windows.as_concrete_TypeRef();
+    let mut bars = Vec::new();
+    // SAFETY: `windows` owns the array for the whole loop. Per
+    // CGWindowListCopyWindowInfo, each value is a CFDictionary whose
+    // kCGWindowLayer is a CFNumber and kCGWindowBounds a CFDictionary; every
+    // pointer read here is borrowed from the array and checked for null.
+    unsafe {
+        for index in 0..CFArrayGetCount(array) {
+            let info = CFArrayGetValueAtIndex(array, index) as CFDictionaryRef;
+            if info.is_null() {
+                continue;
+            }
+            let layer = CFDictionaryGetValue(info, kCGWindowLayer.cast()) as CFNumberRef;
+            let mut level: i32 = 0;
+            if layer.is_null()
+                || !CFNumberGetValue(layer, kCFNumberSInt32Type, (&mut level as *mut i32).cast())
+                || level != MAIN_MENU_WINDOW_LEVEL
+            {
+                continue;
+            }
+            let bounds = CFDictionaryGetValue(info, kCGWindowBounds.cast()) as CFDictionaryRef;
+            if bounds.is_null() {
+                continue;
+            }
+            let bounds: CFDictionary = CFDictionary::wrap_under_get_rule(bounds);
+            if let Some(rect) = CGRect::from_dict_representation(&bounds) {
+                bars.push((
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                ));
+            }
+        }
+    }
+    bars
+}
+
+/// Whether a crossing at `location` lies outside the space the panels of
+/// the display under it reserve (`insets`, by layout input index).
+fn crossing_is_open(
+    layout: &DisplayLayout,
+    insets: &[EdgeInsets],
+    position: Position,
+    location: (f64, f64),
+) -> bool {
+    let Some(point) = point_coordinate(location.0).zip(point_coordinate(location.1)) else {
+        return true;
+    };
+    layout.is_open_at(display_edge(position), point, |index| {
+        insets.get(index).copied().unwrap_or_default()
+    })
 }
 
 fn layout_bounds(layout: &DisplayLayout) -> Option<Bounds> {
@@ -198,6 +286,12 @@ struct InputCaptureState {
     /// union as a filled rectangle, which would create dead edges in stepped
     /// multi-monitor layouts.
     display_layout: DisplayLayout,
+    /// The CGDirectDisplayID of each `display_layout` input index.
+    display_ids: Vec<u32>,
+    /// How crossings stay clear of the menu bar and other panels.
+    edge_insets: EdgeInsetSettings,
+    /// The resolved insets of each `display_layout` input index.
+    open_insets: Vec<EdgeInsets>,
 }
 
 #[derive(Debug)]
@@ -220,6 +314,7 @@ enum ProducerEvent {
     },
     ScreenUnlocked,
     DisplayReconfigured,
+    SetEdgeInsets(EdgeInsetSettings),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -325,6 +420,9 @@ impl InputCaptureState {
             enter_position: None,
             bounds: Bounds::default(),
             display_layout: DisplayLayout::default(),
+            display_ids: Vec::new(),
+            edge_insets: EdgeInsetSettings::default(),
+            open_insets: Vec::new(),
         };
         res.update_bounds()?;
         Ok(res)
@@ -349,6 +447,11 @@ impl InputCaptureState {
                 position,
                 (location.x, location.y),
                 (relative_x, relative_y),
+            ) && crossing_is_open(
+                &self.display_layout,
+                &self.open_insets,
+                position,
+                (location.x, location.y),
             ) {
                 log::debug!("Crossed barrier into position: {position:?}");
                 return Some(position);
@@ -359,11 +462,47 @@ impl InputCaptureState {
 
     // Get the max bounds of all displays
     fn update_bounds(&mut self) -> Result<(), MacosCaptureCreationError> {
-        let layout = query_display_layout().map_err(MacosCaptureCreationError::ActiveDisplays)?;
+        let ids =
+            CGDisplay::active_displays().map_err(MacosCaptureCreationError::ActiveDisplays)?;
+        let layout = display_layout_from_ids(ids.iter().copied());
 
-        self.commit_display_layout(layout);
+        if self.commit_display_layout(layout) {
+            self.display_ids = ids;
+            self.refresh_edge_insets();
+        }
         log::debug!("Updated displays bounds: {0:?}", self.bounds);
         Ok(())
+    }
+
+    /// Re-read the menu bars and resolve each display's insets. Runs with
+    /// every bounds refresh (a reconfiguration, and the two-second poll), so
+    /// a menu bar hidden by a full-screen space is picked up within seconds.
+    fn refresh_edge_insets(&mut self) {
+        let menu_bars = if self.edge_insets.detect {
+            menu_bar_windows()
+        } else {
+            Vec::new()
+        };
+        let insets: Vec<EdgeInsets> = self
+            .display_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let detected = self
+                    .display_layout
+                    .rectangle(index)
+                    .map_or(EdgeInsets::ZERO, |rect| menu_bar_insets(rect, &menu_bars));
+                self.edge_insets
+                    .resolve(Some(id.to_string().as_str()), detected)
+            })
+            .collect();
+        if insets != self.open_insets {
+            log::info!(
+                "edge insets by display id: {:?}",
+                self.display_ids.iter().zip(&insets).collect::<Vec<_>>()
+            );
+            self.open_insets = insets;
+        }
     }
 
     /// Commit one complete geometry generation. If a monitor changes while
@@ -516,6 +655,10 @@ impl InputCaptureState {
                 } else {
                     self.crossing_modifiers.remove(&pos);
                 }
+            }
+            ProducerEvent::SetEdgeInsets(settings) => {
+                self.edge_insets = settings;
+                self.refresh_edge_insets();
             }
             ProducerEvent::EventTapDisabled {
                 recovery_generation,
@@ -2200,6 +2343,59 @@ mod modifier_tests {
     }
 
     #[test]
+    fn crossings_beside_the_menu_bar_are_refused() {
+        let layout = stepped_mac_layout();
+        let insets = [
+            EdgeInsets {
+                top: 24,
+                ..EdgeInsets::ZERO
+            },
+            EdgeInsets {
+                top: 37,
+                ..EdgeInsets::ZERO
+            },
+        ];
+        assert!(!crossing_is_open(
+            &layout,
+            &insets,
+            Position::Right,
+            (3071.5, 10.0)
+        ));
+        assert!(crossing_is_open(
+            &layout,
+            &insets,
+            Position::Right,
+            (3071.5, 24.0)
+        ));
+        assert!(!crossing_is_open(
+            &layout,
+            &insets,
+            Position::Left,
+            (-1728.0, 36.0)
+        ));
+        assert!(crossing_is_open(
+            &layout,
+            &insets,
+            Position::Left,
+            (-1728.0, 37.0)
+        ));
+        // The edge a menu bar runs along stays whole.
+        assert!(crossing_is_open(
+            &layout,
+            &insets,
+            Position::Top,
+            (100.0, 0.0)
+        ));
+        // No insets known for a display: open.
+        assert!(crossing_is_open(
+            &layout,
+            &[],
+            Position::Right,
+            (3071.5, 0.0)
+        ));
+    }
+
+    #[test]
     fn active_capture_anchor_is_reprojected_after_display_reconfiguration() {
         let old_layout = DisplayLayout::new([(0, 0, 1920, 1080)]);
         let mut state = InputCaptureState {
@@ -2215,6 +2411,9 @@ mod modifier_tests {
             }),
             bounds: layout_bounds(&old_layout).expect("old bounds"),
             display_layout: old_layout,
+            display_ids: vec![1],
+            edge_insets: EdgeInsetSettings::default(),
+            open_insets: Vec::new(),
         };
 
         // The old display was replaced by a smaller display shifted right.
@@ -2286,6 +2485,15 @@ impl Capture for MacOSInputCapture {
             .await
             .map_err(|_| CaptureError::CaptureUpdatesClosed)?;
         Ok(())
+    }
+
+    fn set_edge_insets(&mut self, settings: EdgeInsetSettings) {
+        if let Err(e) = self
+            .notify_tx
+            .try_send(ProducerEvent::SetEdgeInsets(settings))
+        {
+            log::warn!("failed to queue edge insets: {e}");
+        }
     }
 
     async fn set_crossing_modifier(

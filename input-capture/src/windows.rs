@@ -9,7 +9,7 @@ use tokio::sync::mpsc::{Receiver, channel};
 
 use input_event::CrossingModifier;
 
-use super::{Capture, CaptureError, CaptureEvent, Position};
+use super::{Capture, CaptureError, CaptureEvent, EdgeInsetSettings, Position};
 
 mod display_util;
 mod event_thread;
@@ -43,6 +43,10 @@ impl Capture for WindowsInputCapture {
     ) -> Result<(), CaptureError> {
         self.event_thread.set_crossing_modifier(pos, modifier);
         Ok(())
+    }
+
+    fn set_edge_insets(&mut self, settings: EdgeInsetSettings) {
+        self.event_thread.set_edge_insets(settings);
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {

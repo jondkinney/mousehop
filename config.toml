@@ -32,3 +32,12 @@ hostname = "thorium"
 ips = ["192.168.178.189", "192.168.178.172"]
 # optional port
 port = 4252
+
+# optional: keep crossing edges clear of the host's panels (menu bar,
+# Dock, taskbar, bars). Detected where the backend can; set a side to
+# override it, for every display or for one display by name.
+[edge_insets]
+# detect = true
+# top = 26
+# [edge_insets.displays.DP-1]
+# top = 32
