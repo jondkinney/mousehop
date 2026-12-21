@@ -14,6 +14,8 @@ concurrency:
 jobs:
   nix:
     strategy:
+      # One platform's failure must not cancel the others.
+      fail-fast: false
       matrix:
         os:
           - ubuntu-latest
