@@ -85,7 +85,7 @@ It can be used as a remote control for any device supported by Mousehop.
 <details>
     <summary>MacOS</summary>
 
-- Download the `.dmg` for your Mac (Intel or Apple Silicon) from the releases page
+- Download the `.dmg` from the releases page. It is for Apple Silicon; v0.17.1 is the last release with one for Intel Macs
 - Open the `.dmg` and drag `Mousehop.app` into `Applications`
 - Launch the app — release builds are signed with a Developer ID and notarized by Apple, so it opens with no Gatekeeper prompt
 - Use the menu bar item to open the settings window or quit Mousehop. Bundled macOS builds run as a menu bar app and do not keep a Dock icon visible.

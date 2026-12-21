@@ -14,7 +14,7 @@ is no release script to run.
    - publishes every workspace crate to crates.io in dependency order;
    - creates the `vX.Y.Z` tag and the GitHub Release.
 4. The GitHub Release fires the packaging workflows automatically:
-   - `release.yml` — Linux / Windows / macOS binaries + DMGs, and the
+   - `release.yml` — Linux / Windows / macOS binaries + DMG, and the
      Flatpak bundle;
    - `aur-publish.yml` — pushes the updated package to the AUR.
 
