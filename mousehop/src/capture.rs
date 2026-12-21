@@ -112,6 +112,7 @@ impl Capture {
         conn: MousehopConnection,
         release_bind: Vec<scancode::Linux>,
         release_threshold_px: u32,
+        edge_insets: input_capture::EdgeInsetSettings,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -130,6 +131,7 @@ impl Capture {
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             release_threshold_px: Rc::new(RefCell::new(release_threshold_px)),
+            edge_insets,
             state: Default::default(),
             command_ctrl_mapper: Default::default(),
             pending_input: Default::default(),
@@ -588,6 +590,9 @@ struct CaptureTask {
     lock_recovery_client: Option<CaptureHandle>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     release_threshold_px: Rc<RefCell<u32>>,
+    /// How crossing edges stay clear of the host's panels; given to each
+    /// backend before it lays out its edges.
+    edge_insets: input_capture::EdgeInsetSettings,
     request_rx: Receiver<CaptureRequest>,
     state: State,
     command_ctrl_mapper: CommandCtrlMapper,
@@ -989,7 +994,8 @@ impl CaptureTask {
             ICaptureEvent::CaptureDisabled,
         );
 
-        /* create barriers for active clients */
+        /* create barriers for active clients, clear of the host's panels */
+        capture.set_edge_insets(self.edge_insets.clone());
         let r = self.create_captures(&mut capture).await;
         if let Err(e) = r {
             capture.terminate().await?;
@@ -2180,6 +2186,7 @@ mod command_ctrl_tests {
             lock_recovery_client: None,
             release_bind: Default::default(),
             release_threshold_px: Default::default(),
+            edge_insets: Default::default(),
             request_rx,
             state: State::WaitingForAck,
             command_ctrl_mapper: Default::default(),

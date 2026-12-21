@@ -149,6 +149,63 @@ impl DisplayRect {
     }
 }
 
+/// The space a host's own panels (a bar, a taskbar, a menu bar, a dock)
+/// reserve along each side of one display, in logical pixels.
+///
+/// A crossing edge stays clear of it across its ends: a top or bottom inset
+/// shortens the display's left and right edges, and a left or right inset the
+/// ends of its top and bottom edges, so a click thrown into a screen corner
+/// reaches the panel instead of starting a crossing. The edge a panel runs
+/// along is left whole.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct EdgeInsets {
+    /// Reserved width along the left side.
+    pub left: u32,
+    /// Reserved height along the top.
+    pub top: u32,
+    /// Reserved width along the right side.
+    pub right: u32,
+    /// Reserved height along the bottom.
+    pub bottom: u32,
+}
+
+impl EdgeInsets {
+    /// No reserved space.
+    pub const ZERO: Self = Self {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+
+    /// Returns whether no side reserves any space.
+    pub const fn is_zero(self) -> bool {
+        self.left == 0 && self.top == 0 && self.right == 0 && self.bottom == 0
+    }
+
+    /// Returns the half-open cross-axis range of `rect`'s `edge` that these
+    /// insets leave open for crossings: a y range for left and right, an x
+    /// range for top and bottom. Empty when the insets cover the whole side.
+    pub fn open_range(self, rect: DisplayRect, edge: DisplayEdge) -> (i32, i32) {
+        let (start, end) = rect.cross_range(edge);
+        let (low, high) = match edge {
+            DisplayEdge::Left | DisplayEdge::Right => (self.top, self.bottom),
+            DisplayEdge::Top | DisplayEdge::Bottom => (self.left, self.right),
+        };
+        let open_start = (i64::from(start) + i64::from(low)).min(i64::from(end));
+        let open_end = (i64::from(end) - i64::from(high)).max(open_start);
+        // Both stay within start..=end, which are valid i32 coordinates.
+        (open_start as i32, open_end as i32)
+    }
+
+    /// Returns whether a crossing at `cross_coordinate` on `rect`'s `edge`
+    /// lies outside the reserved space.
+    pub fn is_open(self, rect: DisplayRect, edge: DisplayEdge, cross_coordinate: i32) -> bool {
+        let (start, end) = self.open_range(rect, edge);
+        cross_coordinate >= start && cross_coordinate < end
+    }
+}
+
 /// A non-overlapping portion of an exposed display-layout edge.
 ///
 /// `start..end` is a half-open range on the cross axis: it is a y range for
@@ -184,6 +241,17 @@ impl EdgeSegment {
     /// Returns whether this segment has no cross-axis coordinates.
     pub const fn is_empty(self) -> bool {
         self.start >= self.end
+    }
+
+    /// Returns this segment shortened to the part `insets` leave open on
+    /// `rect`, the display that owns it. The result may be empty.
+    pub fn inset(self, rect: DisplayRect, insets: EdgeInsets) -> Self {
+        let (open_start, open_end) = insets.open_range(rect, self.edge);
+        Self {
+            start: self.start.max(open_start),
+            end: self.end.min(open_end),
+            ..self
+        }
     }
 
     /// Returns the contour point at `cross_coordinate`, or `None` when the
@@ -385,6 +453,45 @@ impl DisplayLayout {
         segments
     }
 
+    /// Enumerates the exposed segments on `edge`, each shortened by the
+    /// insets of the display that owns it, dropping any left empty.
+    ///
+    /// `insets` is called with a segment's original input index. Use this for
+    /// what takes crossings (capture surfaces, pointer barriers); cursor
+    /// projection keeps the whole contour, since a returning cursor may land
+    /// beside a panel.
+    pub fn open_segments(
+        &self,
+        edge: DisplayEdge,
+        insets: impl Fn(usize) -> EdgeInsets,
+    ) -> Vec<EdgeSegment> {
+        self.exposed_segments(edge)
+            .into_iter()
+            .filter_map(|segment| {
+                let rect = self.rectangle(segment.rect_index)?;
+                let segment = segment.inset(rect, insets(segment.rect_index));
+                (!segment.is_empty()).then_some(segment)
+            })
+            .collect()
+    }
+
+    /// Returns whether a crossing on `edge` at `point`, a point on a display,
+    /// lies outside the space that display's insets reserve. A point on no
+    /// display is not judged here and counts as open.
+    pub fn is_open_at(
+        &self,
+        edge: DisplayEdge,
+        point: (i32, i32),
+        insets: impl Fn(usize) -> EdgeInsets,
+    ) -> bool {
+        self.rects
+            .iter()
+            .find(|(_, rect)| rect.contains(point))
+            .is_none_or(|&(index, rect)| {
+                insets(index).is_open(rect, edge, edge.cross_coordinate(point))
+            })
+    }
+
     /// Projects `desired` onto the actual exposed contour on `edge`.
     ///
     /// The desired point's on-axis coordinate is ignored. If its cross-axis
@@ -446,7 +553,93 @@ fn nearest_segment(segments: &[EdgeSegment], desired: i32) -> Option<(EdgeSegmen
 
 #[cfg(test)]
 mod tests {
-    use super::{DisplayEdge, DisplayLayout, DisplayRect, EdgeSegment};
+    use super::{DisplayEdge, DisplayLayout, DisplayRect, EdgeInsets, EdgeSegment};
+
+    fn top_bar(height: u32) -> EdgeInsets {
+        EdgeInsets {
+            top: height,
+            ..EdgeInsets::ZERO
+        }
+    }
+
+    #[test]
+    fn a_top_bar_shortens_the_side_edges_and_leaves_the_top_whole() {
+        let layout = DisplayLayout::new([(0, 0, 3072, 1728)]);
+        let right = layout.open_segments(DisplayEdge::Right, |_| top_bar(26));
+        assert_eq!(right.len(), 1);
+        assert_eq!((right[0].start, right[0].end), (26, 1728));
+        let top = layout.open_segments(DisplayEdge::Top, |_| top_bar(26));
+        assert_eq!((top[0].start, top[0].end), (0, 3072));
+    }
+
+    #[test]
+    fn insets_apply_per_owning_display_in_layout_coordinates() {
+        // DP-5 has a 26px bar; DP-6 below it has a 40px left panel and a
+        // 30px bottom panel.
+        let layout = DisplayLayout::new(LINUX_RECTS);
+        let insets = |index: usize| match index {
+            1 => top_bar(26),
+            2 => EdgeInsets {
+                left: 40,
+                bottom: 30,
+                ..EdgeInsets::ZERO
+            },
+            _ => EdgeInsets::ZERO,
+        };
+        let right: Vec<_> = layout
+            .open_segments(DisplayEdge::Right, insets)
+            .iter()
+            .map(|s| (s.rect_index, s.start, s.end))
+            .collect();
+        assert_eq!(right, [(1, 26, 1728), (2, 1728, 2058)]);
+        let bottom: Vec<_> = layout
+            .open_segments(DisplayEdge::Bottom, insets)
+            .iter()
+            .map(|s| (s.rect_index, s.start, s.end))
+            .collect();
+        assert!(bottom.contains(&(2, 876, 2116)), "{bottom:?}");
+    }
+
+    #[test]
+    fn an_edge_wholly_beside_a_panel_is_dropped() {
+        let layout = DisplayLayout::new([(0, 0, 1920, 30)]);
+        assert!(
+            layout
+                .open_segments(DisplayEdge::Left, |_| top_bar(40))
+                .is_empty()
+        );
+        let rect = DisplayRect::new(0, 0, 1920, 30).expect("rect");
+        let (start, end) = top_bar(40).open_range(rect, DisplayEdge::Left);
+        assert!(start >= end);
+    }
+
+    #[test]
+    fn crossings_are_judged_on_the_display_under_the_point() {
+        let layout = DisplayLayout::new(MAC_RECTS);
+        // A 37px menu bar on the main display only.
+        let insets = |index: usize| {
+            if index == 0 {
+                top_bar(37)
+            } else {
+                EdgeInsets::ZERO
+            }
+        };
+        assert!(!layout.is_open_at(DisplayEdge::Right, (3071, 0), insets));
+        assert!(!layout.is_open_at(DisplayEdge::Right, (3071, 36), insets));
+        assert!(layout.is_open_at(DisplayEdge::Right, (3071, 37), insets));
+        assert!(layout.is_open_at(DisplayEdge::Left, (-1728, 0), insets));
+        assert!(layout.is_open_at(DisplayEdge::Top, (3000, 0), insets));
+        assert!(layout.is_open_at(DisplayEdge::Right, (9000, 0), insets));
+    }
+
+    #[test]
+    fn cursor_projection_keeps_the_whole_contour() {
+        let layout = DisplayLayout::new([(0, 0, 3072, 1728)]);
+        assert_eq!(
+            layout.project_point(DisplayEdge::Right, (0, 5)),
+            Some((3071, 5))
+        );
+    }
 
     const LINUX_RECTS: [(i32, i32, u32, u32); 3] = [
         (-1024, 0, 1024, 600),  // DVI-I-1

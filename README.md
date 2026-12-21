@@ -442,6 +442,15 @@ command_as_ctrl = true
 # optional: cross this edge only while either Control key is held
 require_crossing_modifier = true
 crossing_modifier = "control"
+
+# optional: keep crossing edges clear of the host's panels (menu bar,
+# Dock, taskbar, bars). Detected where the backend can; set a side to
+# override it, for every display or for one display by name.
+[edge_insets]
+# detect = true
+# top = 26
+# [edge_insets.displays.DP-1]
+# top = 32
 ```
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
@@ -473,6 +482,52 @@ Choose Control, Alt/Option, Shift, or Super/Command/Windows in the GUI. The
 equivalent `[[clients]]` settings are `require_crossing_modifier = true` and
 `crossing_modifier = "control"`, `"alt"`, `"shift"`, or `"super"`. The
 default is off, so existing clients retain automatic edge crossing.
+
+### Keep edges clear of panels
+
+A crossing edge that runs past the host's menu bar, Dock, taskbar or
+status bar would catch a click thrown into that corner and start a
+crossing instead. Mousehop keeps the edges clear of those panels: a bar
+along the top of a display shortens that display's left and right
+edges by its height, and a panel along the left or right shortens the
+ends of its top and bottom edges. The edge a panel runs along stays
+whole, so a top bar never blocks crossing to a client above.
+
+Where the backend can measure the panels, it does so by itself:
+
+| Backend | Detected | Display names |
+|---|---|---|
+| layer-shell on Hyprland | every panel's reserved area (`hyprctl monitors`) | output names, e.g. `DP-1` |
+| layer-shell elsewhere | nothing | output names, e.g. `DP-1` |
+| macOS | the menu bar of each display (not the Dock) | display IDs, e.g. `1`, as the daemon logs them |
+| Windows | the taskbar and docked app bars (each monitor's work area) | `DISPLAY1`, `DISPLAY2`, ... |
+| libei (GNOME, KDE) | nothing; per-display sides are ignored | none |
+| x11 | not supported | none |
+
+Set any side under `[edge_insets]` to override what was detected, for
+every display, or under `[edge_insets.displays.<name>]` for one
+display. Each side is taken from the first of: the display's own
+table, the sides set for every display, what was detected, zero.
+`detect = false` turns detection off, leaving only the sides you set.
+Values are in the backend's display units: logical pixels on Wayland,
+points on macOS, and physical pixels on Windows.
+
+```toml
+[edge_insets]
+# every display: 26px from the top, whatever was detected
+top = 26
+
+# this display: also stay 80px clear of a Dock at the bottom
+[edge_insets.displays.1]
+bottom = 80
+```
+
+The panels are measured whenever the edges are laid out: on Hyprland
+when a client is added or the outputs change; on macOS at every display
+change and every two seconds (so a menu bar hidden by a full-screen
+space follows within seconds); on Windows whenever the work area or
+displays change. The `[edge_insets]` settings themselves are read when
+the daemon starts.
 
 ### Multi-homed peers (interfaces, latency, locking)
 
@@ -607,6 +662,7 @@ The following sections detail the emulation and capture backends provided by mou
 - `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
 - Hyprland automatically prefers `layer-shell` capture because monitor hotplug can make its input-capture portal publish transient pointer barriers that tear down the EIS keyboard seat. An explicit backend selection still takes precedence.
 - Current peers exchange their full logical monitor topology, allowing cross-screen entry, return tracking, and cursor warps to follow exposed edges in stepped or negative-origin multi-monitor layouts. Older peers continue to use rectangular display bounds.
+- Crossing edges stay clear of the host's panels: the menu bar on macOS, the taskbar on Windows, and every panel's reserved area on Hyprland are detected, and `[edge_insets]` overrides them per side, globally or per display. libei barriers honor only the global sides, other layer-shell compositors only what is set, and x11 capture is not supported. See [Keep edges clear of panels](#keep-edges-clear-of-panels).
 - On layer-shell, local fallback returns explicitly place the cursor at the current display edge after releasing the pointer lock when the compositor supports virtual-pointer input. Other compositors use the pointer-lock position hint.
 - `windows`: Backend for input capture on Windows.
 - `macos`: Backend for input capture on MacOS.

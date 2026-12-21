@@ -19,11 +19,13 @@ use input_event::{
     scancode,
 };
 
+pub use edge_insets::{EdgeInsetSettings, EdgeInsets, InsetOverride};
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
 pub mod clipboard;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod desktop_entries;
+pub mod edge_insets;
 pub mod error;
 pub mod frontmost_app;
 
@@ -503,6 +505,13 @@ impl InputCapture {
     /// no need to recreate the backend.
     pub fn set_release_threshold(&mut self, threshold: u32) {
         self.release_threshold_px = threshold;
+    }
+
+    /// Configure how crossing edges stay clear of the host's panels. Set it
+    /// before creating captures: backends apply it when they lay out their
+    /// edges.
+    pub fn set_edge_insets(&mut self, settings: EdgeInsetSettings) {
+        self.capture.set_edge_insets(settings);
     }
 
     /// Cache the peer's display geometry for a position. Used by
@@ -1268,6 +1277,12 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;
+
+    /// Configure how crossing edges stay clear of the host's panels (see
+    /// [`edge_insets`]). Applied the next time the backend lays out its
+    /// edges. The default ignores it, for backends that cannot shorten an
+    /// edge.
+    fn set_edge_insets(&mut self, _settings: EdgeInsetSettings) {}
 
     /// Host's own display geometry. Default implementation returns
     /// `None`; backends that can query their own dimensions override

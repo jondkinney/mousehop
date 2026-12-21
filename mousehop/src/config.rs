@@ -90,6 +90,71 @@ struct ConfigToml {
     /// purely additive on top of platform-specific automatic
     /// detection (e.g. macOS `org.nspasteboard.ConcealedType`).
     clipboard_suppress_apps: Option<ClipboardSuppression>,
+    /// How crossing edges stay clear of the host's panels (menu bar, Dock,
+    /// taskbar, Hyprland bars). Absent means: detect them where the capture
+    /// backend can. See [`TomlEdgeInsets`].
+    edge_insets: Option<TomlEdgeInsets>,
+}
+
+/// `[edge_insets]`: the space at each side of a display that crossing
+/// edges stay clear of, in the backend's display units (logical pixels or
+/// points; physical pixels on Windows).
+///
+/// A top or bottom inset shortens the left and right edges; a left or
+/// right inset shortens the ends of the top and bottom edges. The edge a
+/// panel runs along stays whole. Each side is taken from the first of: the
+/// display's own table under `displays` (keyed by display name), the sides
+/// set here, what the backend detected (unless `detect = false`), zero.
+#[derive(Clone, Serialize, Deserialize, Debug, Default, Eq, PartialEq)]
+struct TomlEdgeInsets {
+    /// Measure the host's panels where the backend can. Default true.
+    detect: Option<bool>,
+    left: Option<u32>,
+    top: Option<u32>,
+    right: Option<u32>,
+    bottom: Option<u32>,
+    /// Per-display sides, keyed by display name: the Wayland output name
+    /// (`DP-1`), the macOS display ID, or the Windows device (`DISPLAY1`).
+    displays: Option<HashMap<String, TomlInsetSides>>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default, Eq, PartialEq)]
+struct TomlInsetSides {
+    left: Option<u32>,
+    top: Option<u32>,
+    right: Option<u32>,
+    bottom: Option<u32>,
+}
+
+impl From<&TomlInsetSides> for input_capture::InsetOverride {
+    fn from(sides: &TomlInsetSides) -> Self {
+        Self {
+            left: sides.left,
+            top: sides.top,
+            right: sides.right,
+            bottom: sides.bottom,
+        }
+    }
+}
+
+impl From<&TomlEdgeInsets> for input_capture::EdgeInsetSettings {
+    fn from(toml: &TomlEdgeInsets) -> Self {
+        Self {
+            detect: toml.detect.unwrap_or(true),
+            all: input_capture::InsetOverride {
+                left: toml.left,
+                top: toml.top,
+                right: toml.right,
+                bottom: toml.bottom,
+            },
+            displays: toml
+                .displays
+                .iter()
+                .flatten()
+                .map(|(name, sides)| (name.clone(), sides.into()))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -627,6 +692,16 @@ impl Config {
         }
     }
 
+    /// How crossing edges stay clear of the host's panels: detected where
+    /// the backend can, with the `[edge_insets]` overrides on top.
+    pub fn edge_insets(&self) -> input_capture::EdgeInsetSettings {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.edge_insets.as_ref())
+            .map(Into::into)
+            .unwrap_or_default()
+    }
+
     /// Pixel threshold for the wall-press auto-release fallback.
     /// 0 disables it.
     pub fn release_threshold_px(&self) -> u32 {
@@ -842,6 +917,44 @@ mod connection_mode_tests {
                 .expect("serialize config");
         let reloaded: ConfigToml = toml::from_str(&serialized).expect("reload config");
         assert_eq!(reloaded.clients, None);
+    }
+
+    #[test]
+    fn edge_insets_default_to_detection_with_no_overrides() {
+        let config = config_with_no_clients();
+        let settings = config.edge_insets();
+        assert!(settings.detect);
+        assert!(settings.all.is_empty());
+        assert!(settings.displays.is_empty());
+    }
+
+    #[test]
+    fn edge_insets_parse_globally_and_per_display_and_roundtrip() {
+        let parsed: ConfigToml = toml::from_str(
+            r#"
+            port = 4242
+
+            [edge_insets]
+            detect = false
+            top = 26
+
+            [edge_insets.displays.DP-5]
+            top = 30
+            right = 4
+            "#,
+        )
+        .expect("parse edge insets");
+        let toml = parsed.edge_insets.clone().expect("edge insets table");
+        let settings = input_capture::EdgeInsetSettings::from(&toml);
+        assert!(!settings.detect);
+        assert_eq!(settings.all.top, Some(26));
+        assert_eq!(settings.all.left, None);
+        let dp5 = &settings.displays["DP-5"];
+        assert_eq!((dp5.top, dp5.right, dp5.bottom), (Some(30), Some(4), None));
+
+        let serialized = toml_edit::ser::to_string_pretty(&parsed).expect("serialize config");
+        let reloaded: ConfigToml = toml::from_str(&serialized).expect("reload config");
+        assert_eq!(reloaded.edge_insets, parsed.edge_insets);
     }
 
     #[test]

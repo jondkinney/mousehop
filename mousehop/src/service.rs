@@ -237,6 +237,7 @@ impl Service {
             conn,
             config.release_bind(),
             config.release_threshold_px(),
+            config.edge_insets(),
         );
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, listener);

@@ -8,27 +8,28 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
-    EnumDisplayDevicesW, EnumDisplaySettingsW,
+    EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR,
+    MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
     HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER,
-    WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    RegisterClassW, SPI_SETWORKAREA, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WM_USER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    WNDPROC, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use input_event::{
@@ -38,6 +39,7 @@ use input_event::{
 };
 
 use super::{CaptureEvent, Position, display_util};
+use crate::edge_insets::{EdgeInsetSettings, EdgeInsets, work_area_insets};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -70,6 +72,10 @@ impl EventThread {
 
     pub(crate) fn set_crossing_modifier(&self, pos: Position, modifier: Option<CrossingModifier>) {
         self.client_update(ClientUpdate::SetCrossingModifier(pos, modifier));
+    }
+
+    pub(crate) fn set_edge_insets(&self, settings: EdgeInsetSettings) {
+        self.client_update(ClientUpdate::SetEdgeInsets(settings));
     }
 
     fn exit(&self) {
@@ -107,6 +113,7 @@ enum ClientUpdate {
     Create(Position),
     Destroy(Position),
     SetCrossingModifier(Position, Option<CrossingModifier>),
+    SetEdgeInsets(EdgeInsetSettings),
 }
 
 /// `SetTimer` id for the low-level-hook watchdog.
@@ -134,6 +141,10 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+    /// How crossings stay clear of the taskbar and other panels.
+    static EDGE_INSETS: RefCell<EdgeInsetSettings> = RefCell::new(EdgeInsetSettings::default());
+    /// The resolved insets of each entry of `DISPLAYS`, refreshed with it.
+    static OPEN_INSETS: RefCell<Vec<EdgeInsets>> = const { RefCell::new(Vec::new()) };
     /// True while the host's session is locked. Set/cleared from the
     /// `WM_WTSSESSION_CHANGE` window message. While true, barrier
     /// crossings are suppressed and any active capture is released —
@@ -425,6 +436,15 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
+    /* keep off the space the taskbar and other panels reserve */
+    let open = DISPLAYS.with_borrow(|(displays, _)| {
+        OPEN_INSETS
+            .with_borrow(|insets| display_util::crossing_is_open(prev_pos, displays, insets, pos))
+    });
+    if !open {
+        return ret;
+    }
+
     if CROSSING_MODIFIERS.with_borrow(|modifiers| {
         modifiers
             .get(&pos)
@@ -524,6 +544,10 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     if uint == WM_DISPLAYCHANGE {
         log::debug!("display resolution changed");
+        DISPLAY_RESOLUTION_GENERATION.fetch_add(1, Ordering::Release);
+    } else if uint == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize {
+        // The taskbar moved, resized or toggled auto-hide.
+        log::debug!("work area changed");
         DISPLAY_RESOLUTION_GENERATION.fetch_add(1, Ordering::Release);
     } else if uint == WM_TIMER {
         if wparam.0 == HOOK_WATCHDOG_TIMER {
@@ -652,14 +676,107 @@ static DISPLAY_RESOLUTION_GENERATION: AtomicI32 = AtomicI32::new(1);
 fn update_display_regions(displays: &mut Vec<RECT>, generation: &mut i32) {
     let global_generation = DISPLAY_RESOLUTION_GENERATION.load(Ordering::Acquire);
     if *generation != global_generation {
-        enumerate_displays(displays);
+        let names = enumerate_displays(displays);
         log::debug!("displays: {displays:?}");
+        refresh_open_insets(displays, &names);
         *generation = global_generation;
     }
 }
 
-fn enumerate_displays(display_rects: &mut Vec<RECT>) {
+/// Resolve each display's insets: the space its work area leaves out (the
+/// taskbar, docked app bars), then the user's overrides, by display name
+/// without the `\\.\` prefix (`DISPLAY1`).
+fn refresh_open_insets(displays: &[RECT], names: &[String]) {
+    let insets: Vec<EdgeInsets> = EDGE_INSETS.with_borrow(|settings| {
+        let work_areas = if settings.detect {
+            monitor_work_areas()
+        } else {
+            Vec::new()
+        };
+        displays
+            .iter()
+            .zip(names)
+            .map(|(display, name)| {
+                let size = (
+                    u32::try_from(display.right - display.left).unwrap_or(0),
+                    u32::try_from(display.bottom - display.top).unwrap_or(0),
+                );
+                let detected = work_areas
+                    .iter()
+                    .find(|(device, _, _)| device == name)
+                    .map_or(EdgeInsets::ZERO, |(_, monitor, work)| {
+                        work_area_insets(rect_sides(monitor), rect_sides(work), size)
+                    });
+                settings.resolve(Some(display_name(name)), detected)
+            })
+            .collect()
+    });
+    log::debug!(
+        "edge insets: {:?}",
+        names.iter().zip(&insets).collect::<Vec<_>>()
+    );
+    OPEN_INSETS.replace(insets);
+}
+
+fn display_name(device: &str) -> &str {
+    device.strip_prefix(r"\\.\").unwrap_or(device)
+}
+
+fn rect_sides(rect: &RECT) -> (i32, i32, i32, i32) {
+    (rect.left, rect.top, rect.right, rect.bottom)
+}
+
+fn wide_to_string(wide: &[u16]) -> String {
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    String::from_utf16_lossy(&wide[..len])
+}
+
+/// Every monitor's device name, full rectangle and work area.
+fn monitor_work_areas() -> Vec<(String, RECT, RECT)> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _clip: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` is the address of the Vec below, which outlives the
+        // enumeration that calls this.
+        let areas = unsafe { &mut *(data.0 as *mut Vec<(String, RECT, RECT)>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: MONITORINFOEXW starts with MONITORINFO, and cbSize tells
+        // GetMonitorInfoW it may fill the device name too.
+        if unsafe { GetMonitorInfoW(monitor, addr_of_mut!(info).cast::<MONITORINFO>()) }.as_bool() {
+            areas.push((
+                wide_to_string(&info.szDevice),
+                info.monitorInfo.rcMonitor,
+                info.monitorInfo.rcWork,
+            ));
+        }
+        TRUE
+    }
+
+    let mut areas: Vec<(String, RECT, RECT)> = Vec::new();
+    // SAFETY: the callback runs only during this call, while `areas` lives.
+    let enumerated = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(addr_of_mut!(areas) as isize),
+        )
+    };
+    if !enumerated.as_bool() {
+        log::debug!("EnumDisplayMonitors failed; no work areas");
+    }
+    areas
+}
+
+/// Fill `display_rects` with every desktop display, in physical pixels, and
+/// return the device name (`\\.\DISPLAY1`) of each, in the same order.
+fn enumerate_displays(display_rects: &mut Vec<RECT>) -> Vec<String> {
     display_rects.clear();
+    let mut names = Vec::new();
     unsafe {
         let mut devices = vec![];
         for i in 0.. {
@@ -698,8 +815,10 @@ fn enumerate_displays(display_rects: &mut Vec<RECT>) {
                 top: y,
                 bottom: y + height as i32,
             });
+            names.push(wide_to_string(&device));
         }
     }
+    names
 }
 
 fn update_clients(request: ClientUpdate) {
@@ -724,6 +843,11 @@ fn update_clients(request: ClientUpdate) {
                     modifiers.remove(&pos);
                 }
             });
+        }
+        ClientUpdate::SetEdgeInsets(settings) => {
+            EDGE_INSETS.replace(settings);
+            // Resolved with the displays, on the next mouse move.
+            DISPLAY_RESOLUTION_GENERATION.fetch_add(1, Ordering::Release);
         }
     }
 }

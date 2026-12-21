@@ -69,11 +69,15 @@ use wayland_client::{
 
 use input_event::{
     CrossingModifier, Event, KeyboardEvent, PointerEvent,
-    display::{DisplayEdge, DisplayLayout, EdgeSegment},
+    display::{DisplayEdge, DisplayLayout, EdgeInsets, EdgeSegment},
     scancode,
 };
 
-use crate::{CaptureError, CaptureEvent, normalize_cursor_in_layout};
+use crate::{
+    CaptureError, CaptureEvent,
+    edge_insets::{EdgeInsetSettings, parse_hyprland_reserved},
+    normalize_cursor_in_layout,
+};
 
 use super::{
     Capture, Position,
@@ -126,6 +130,9 @@ struct OutputInfo {
 
 struct State {
     active_positions: HashSet<Position>,
+    /// How the edge surfaces stay clear of the host's panels; read whenever
+    /// they are laid out.
+    edge_insets: EdgeInsetSettings,
     /// Optional per-edge modifier preflight. An absent entry preserves the
     /// historical immediate-grab path without adding an edge check.
     crossing_modifiers: HashMap<Position, CrossingModifier>,
@@ -361,8 +368,34 @@ fn lost_active_seat_device(
 
 fn get_output_configuration(state: &State, pos: Position) -> Vec<(Output, EdgeSegment)> {
     let layout = output_layout(&state.outputs);
+    let detected = if state.edge_insets.detect {
+        hyprland_reserved()
+    } else {
+        HashMap::new()
+    };
+    let output_name = |index: usize| {
+        state
+            .outputs
+            .get(index)
+            .and_then(|output| output.info.as_ref())
+            .map(|info| info.name.as_str())
+    };
     layout
-        .exposed_segments(display_edge(pos))
+        .open_segments(display_edge(pos), |index| {
+            let name = output_name(index);
+            let found = name
+                .and_then(|name| detected.get(name))
+                .copied()
+                .unwrap_or_default();
+            let insets = state.edge_insets.resolve(name, found);
+            if !insets.is_zero() {
+                log::debug!(
+                    "edge insets for {}: {insets:?} (detected {found:?})",
+                    name.unwrap_or("unknown output")
+                );
+            }
+            insets
+        })
         .into_iter()
         .filter_map(|segment| {
             state
@@ -372,6 +405,31 @@ fn get_output_configuration(state: &State, pos: Position) -> Vec<(Output, EdgeSe
                 .map(|output| (output, segment))
         })
         .collect()
+}
+
+/// Each output's reserved area, by output name, or nothing off Hyprland.
+/// Read whenever the edge surfaces are laid out (a client added, outputs
+/// changed); Hyprland announces no event when a panel's reservation changes.
+fn hyprland_reserved() -> HashMap<String, EdgeInsets> {
+    if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return HashMap::new();
+    }
+    match std::process::Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            parse_hyprland_reserved(&String::from_utf8_lossy(&output.stdout))
+        }
+        Ok(output) => {
+            log::debug!("hyprctl monitors failed: {}", output.status);
+            HashMap::new()
+        }
+        Err(e) => {
+            log::debug!("could not run hyprctl: {e}");
+            HashMap::new()
+        }
+    }
 }
 
 fn draw(f: &mut File, (width, height): (u32, u32)) {
@@ -434,6 +492,7 @@ impl LayerShellInputCapture {
 
         let mut state = State {
             active_positions: Default::default(),
+            edge_insets: EdgeInsetSettings::default(),
             crossing_modifiers: Default::default(),
             pointer: None,
             keyboard: None,
@@ -877,6 +936,21 @@ impl Inner {
 
 #[async_trait]
 impl Capture for LayerShellInputCapture {
+    fn set_edge_insets(&mut self, settings: EdgeInsetSettings) {
+        let inner = self.0.get_mut();
+        if inner.state.edge_insets == settings {
+            return;
+        }
+        inner.state.edge_insets = settings;
+        // Normally set before any edge exists; lay out live edges again.
+        if !inner.state.active_windows.is_empty() {
+            inner.state.update_windows();
+            if let Err(e) = inner.flush_events() {
+                log::warn!("failed to flush relaid edges: {e}");
+            }
+        }
+    }
+
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
         self.add_client(pos);
         let inner = self.0.get_mut();
