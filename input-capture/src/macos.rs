@@ -16,7 +16,6 @@ use core_foundation::{
 };
 use core_foundation_sys::{
     array::{CFArrayGetCount, CFArrayGetValueAtIndex},
-    dictionary::{CFDictionaryGetValue, CFDictionaryRef},
     number::{CFNumberGetValue, CFNumberRef, kCFNumberSInt32Type},
 };
 use core_graphics::{
@@ -152,7 +151,10 @@ fn menu_bar_windows() -> Vec<(f64, f64, f64, f64)> {
             if bounds.is_null() {
                 continue;
             }
-            let bounds: CFDictionary = CFDictionary::wrap_under_get_rule(bounds);
+            // This module declares CFDictionaryRef as a mutable void pointer
+            // for its own CoreFoundation calls; CFDictionary wants the typed one.
+            let bounds: CFDictionary =
+                CFDictionary::wrap_under_get_rule(bounds.cast_const().cast());
             if let Some(rect) = CGRect::from_dict_representation(&bounds) {
                 bars.push((
                     rect.origin.x,
