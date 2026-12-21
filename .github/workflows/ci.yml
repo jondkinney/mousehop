@@ -37,7 +37,6 @@ jobs:
         os:
           - ubuntu-latest
           - macos-latest
-          - macos-15-intel
           - windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -89,6 +88,10 @@ jobs:
           echo "C:\gtk-build\gtk\x64\release\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Windows - build gtk on cache miss
         if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+        # Outside the checkout: gvsbuild installs its own Rust, and inside
+        # it our rust-toolchain.toml would win and be too old for the
+        # cargo-c that librsvg needs.
+        working-directory: ${{ runner.temp }}
         run: |
           py -m venv .venv
           .venv\Scripts\activate.ps1

@@ -22,7 +22,6 @@
           [
             "aarch64-darwin"
             "aarch64-linux"
-            "x86_64-darwin"
             "x86_64-linux"
           ]
           (
@@ -66,7 +65,7 @@
                   # The pinned nixpkgs still uses crates.io's rate-limited API
                   # endpoint. Rewrite only fixed-output crate downloads to the
                   # immutable CDN, preserving the known-good package graph for
-                  # Linux and both supported macOS architectures.
+                  # Linux and macOS.
                   importCargoLock = pkgs.buildPackages.callPackage "${nixpkgs}/pkgs/build-support/rust/import-cargo-lock.nix" {
                     cargo = rustToolchainForBuild;
                     fetchurl =
