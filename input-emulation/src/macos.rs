@@ -33,6 +33,11 @@ const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 /// global preference can't be read (see [`read_key_repeat_prefs`]).
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+/// How far (global display points, per axis) a press may land from the
+/// previous press and still extend it into a double/triple click. Forwarded
+/// motion between the two halves of a double-click is usually a few points of
+/// sensor jitter; a larger move means the user aimed somewhere else.
+const DOUBLE_CLICK_SLOP: CGFloat = 5.0;
 
 /// Reads this Mac's keyboard repeat settings and returns them as
 /// `(initial_delay, repeat_interval)`.
@@ -116,10 +121,9 @@ pub(crate) struct MacOSEmulation {
     repeat_key: Option<CGKeyCode>,
     /// current state of the mouse buttons (tracked by evdev button code)
     pressed_buttons: HashSet<u32>,
-    /// button previously pressed (evdev button code)
-    previous_button: Option<u32>,
-    /// timestamp of previous click (button down)
-    previous_button_click: Option<Instant>,
+    /// previous button press, which a following press may extend into a
+    /// double/triple click
+    previous_click: Option<PreviousClick>,
     /// click state, i.e. number of clicks in quick succession
     button_click_state: i64,
     /// current modifier state
@@ -192,6 +196,48 @@ fn button_event_spec(button: u32, state: u32) -> Option<ButtonEventSpec> {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PreviousClick {
+    /// evdev button code
+    button: u32,
+    at: Instant,
+    location: CGPoint,
+}
+
+/// Click count for a press: it extends `current_state` only for the same
+/// button, within the double-click interval, and near where the previous
+/// press landed. Distance decides rather than whether any motion arrived in
+/// between, so a few points of forwarded jitter between the two halves of a
+/// double-click no longer turn it into two single clicks.
+fn next_click_state(
+    previous: Option<PreviousClick>,
+    current_state: i64,
+    button: u32,
+    location: CGPoint,
+    now: Instant,
+) -> i64 {
+    let extends_previous = previous.is_some_and(|previous| {
+        previous.button == button
+            && now.saturating_duration_since(previous.at) < DOUBLE_CLICK_INTERVAL
+            && (location.x - previous.location.x).abs() <= DOUBLE_CLICK_SLOP
+            && (location.y - previous.location.y).abs() <= DOUBLE_CLICK_SLOP
+    });
+    if extends_previous {
+        current_state + 1
+    } else {
+        1
+    }
+}
+
+/// Whether a pointer event ends a multi-click chain. Only scrolling does;
+/// motion is judged by distance at the next press instead.
+fn ends_click_chain(event: &PointerEvent) -> bool {
+    matches!(
+        event,
+        PointerEvent::Axis { .. } | PointerEvent::AxisDiscrete120 { .. }
+    )
+}
+
 fn commit_button_state(pressed: &mut HashSet<u32>, button: u32, state: u32) {
     if state == 1 {
         pressed.insert(button);
@@ -211,8 +257,7 @@ impl MacOSEmulation {
         Ok(Self {
             event_source,
             pressed_buttons: HashSet::new(),
-            previous_button: None,
-            previous_button_click: None,
+            previous_click: None,
             button_click_state: 0,
             repeat_task: None,
             repeat_key: None,
@@ -257,32 +302,55 @@ impl MacOSEmulation {
         Some(event.location())
     }
 
-    fn next_button_click_state(&self, button: u32, state: u32) -> i64 {
+    fn next_button_click_state(
+        &self,
+        button: u32,
+        state: u32,
+        location: CGPoint,
+        now: Instant,
+    ) -> i64 {
         if state != 1 {
             return self.button_click_state;
         }
-        if self.previous_button == Some(button)
-            && self
-                .previous_button_click
-                .is_some_and(|instant| instant.elapsed() < DOUBLE_CLICK_INTERVAL)
-        {
-            self.button_click_state + 1
-        } else {
-            1
-        }
+        next_click_state(
+            self.previous_click,
+            self.button_click_state,
+            button,
+            location,
+            now,
+        )
+    }
+
+    /// Post a pointer event carrying the tracked modifier state.
+    ///
+    /// Events created from the `CombinedSessionState` source inherit the
+    /// session's modifier flags at creation time, and WindowServer applies our
+    /// posted `FlagsChanged` asynchronously, so a pointer event created right
+    /// after a forwarded Shift-up can still inherit Shift. Posting at the HID
+    /// tap makes that event's flags the session's modifier state again; every
+    /// later pointer event inherits it, and Shift stays held system-wide (local
+    /// keyboard and trackpad included) until some key event resets it.
+    fn post_pointer_event(&self, event: &CGEvent) {
+        event.set_flags(pointer_event_flags(
+            event.get_flags(),
+            self.modifier_state.get(),
+        ));
+        event.post(CGEventTapLocation::HID);
     }
 
     /// Create and post one button transition without changing local tracking.
     /// The caller commits `pressed_buttons` only after this succeeds, so a
     /// locked-session/event-creation failure cannot turn later motion into a
     /// phantom drag.
-    fn post_button_event(&self, button: u32, state: u32, click_state: i64) -> bool {
+    fn post_button_event(
+        &self,
+        button: u32,
+        state: u32,
+        click_state: i64,
+        location: CGPoint,
+    ) -> bool {
         let Some(spec) = button_event_spec(button, state) else {
             log::warn!("invalid button event: {button},{state}");
-            return false;
-        };
-        let Some(location) = self.get_mouse_location() else {
-            log::warn!("could not get mouse location!");
             return false;
         };
         let Ok(event) = CGEvent::new_mouse_event(
@@ -298,15 +366,22 @@ impl MacOSEmulation {
         if let Some(button_number) = spec.button_number {
             event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button_number);
         }
-        event.post(CGEventTapLocation::HID);
+        self.post_pointer_event(&event);
         true
     }
 
     fn release_tracked_buttons(&mut self) {
         let mut pressed = self.pressed_buttons.iter().copied().collect::<Vec<_>>();
         pressed.sort_unstable();
+        let location = self.get_mouse_location();
+        if location.is_none() && !pressed.is_empty() {
+            log::warn!("could not get mouse location!");
+        }
         for button in pressed {
-            if !self.post_button_event(button, 0, self.button_click_state) {
+            let posted = location.is_some_and(|location| {
+                self.post_button_event(button, 0, self.button_click_state, location)
+            });
+            if !posted {
                 log::warn!("unable to synthesize release for stuck mouse button {button}");
             }
         }
@@ -314,8 +389,7 @@ impl MacOSEmulation {
         // Even if secure input prevented posting an up, never carry a stale
         // drag into a later authenticated peer session.
         self.pressed_buttons.clear();
-        self.previous_button = None;
-        self.previous_button_click = None;
+        self.previous_click = None;
         self.button_click_state = 0;
     }
 
@@ -608,15 +682,21 @@ impl Emulation for MacOSEmulation {
                         };
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
-                        event.post(CGEventTapLocation::HID);
+                        self.post_pointer_event(&event);
                     }
                     PointerEvent::Button {
                         time: _,
                         button,
                         state,
                     } => {
-                        let click_state = self.next_button_click_state(button, state);
-                        if !self.post_button_event(button, state, click_state) {
+                        let Some(location) = self.get_mouse_location() else {
+                            log::warn!("could not get mouse location!");
+                            return Ok(());
+                        };
+                        let now = Instant::now();
+                        let click_state =
+                            self.next_button_click_state(button, state, location, now);
+                        if !self.post_button_event(button, state, click_state, location) {
                             return Ok(());
                         }
 
@@ -626,8 +706,11 @@ impl Emulation for MacOSEmulation {
                         commit_button_state(&mut self.pressed_buttons, button, state);
                         if state == 1 {
                             self.button_click_state = click_state;
-                            self.previous_button = Some(button);
-                            self.previous_button_click = Some(Instant::now());
+                            self.previous_click = Some(PreviousClick {
+                                button,
+                                at: now,
+                                location,
+                            });
                         }
                         log::debug!("click_state: {}", self.button_click_state);
                     }
@@ -658,7 +741,7 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
-                        event.post(CGEventTapLocation::HID);
+                        self.post_pointer_event(&event);
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
                         const LINES_PER_STEP: i32 = 3;
@@ -684,12 +767,11 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
-                        event.post(CGEventTapLocation::HID);
+                        self.post_pointer_event(&event);
                     }
                 }
 
-                // reset button click state in case it's not a button event
-                if !matches!(pointer_event, PointerEvent::Button { .. }) {
+                if ends_click_chain(&pointer_event) {
                     self.button_click_state = 0;
                 }
             }
@@ -1003,6 +1085,27 @@ fn to_cgevent_flags(depressed: XMods) -> CGEventFlags {
     flags
 }
 
+/// IOLLEvent.h per-side device bits for Control, Shift, Command and Option
+/// (`NX_DEVICE{L,R}{CTL,SHIFT,CMD,ALT}KEYMASK`).
+const NX_DEVICE_MODIFIER_SIDE_BITS: u64 = 0x0000_207F;
+
+/// Modifier bits a posted pointer event takes from the tracked state instead
+/// of its event source. Caps Lock and Fn stay as inherited: Caps Lock is a lock
+/// the system owns, and this backend never synthesizes Fn.
+const HELD_MODIFIER_BITS: u64 = CGEventFlags::CGEventFlagShift.bits()
+    | CGEventFlags::CGEventFlagControl.bits()
+    | CGEventFlags::CGEventFlagAlternate.bits()
+    | CGEventFlags::CGEventFlagCommand.bits()
+    | NX_DEVICE_MODIFIER_SIDE_BITS;
+
+/// Flags for a pointer event about to be posted: whatever it inherited from
+/// its source, except that the held modifiers come from `modifiers`.
+fn pointer_event_flags(inherited: CGEventFlags, modifiers: XMods) -> CGEventFlags {
+    let kept = inherited.bits() & !HELD_MODIFIER_BITS;
+    let held = to_cgevent_flags(modifiers).bits() & HELD_MODIFIER_BITS;
+    CGEventFlags::from_bits_retain(kept | held)
+}
+
 bitflags! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     struct PhysicalModifiers: u16 {
@@ -1041,11 +1144,14 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::{
-        PhysicalModifiers, XMods, button_event_spec, commit_button_state, is_caps_lock,
-        set_modifiers, toggle_caps_lock, union_to_global, update_modifiers,
+        DOUBLE_CLICK_INTERVAL, DOUBLE_CLICK_SLOP, PhysicalModifiers, PreviousClick, XMods,
+        button_event_spec, commit_button_state, ends_click_chain, is_caps_lock, next_click_state,
+        pointer_event_flags, set_modifiers, toggle_caps_lock, union_to_global, update_modifiers,
     };
+    use core_graphics::display::CGPoint;
+    use core_graphics::event::CGEventFlags;
     use input_event::{
-        BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
+        BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerEvent,
         scancode::Linux::{
             self, KeyCapsLock, KeyLeftAlt, KeyLeftCtrl, KeyLeftMeta, KeyLeftShift, KeyRightCtrl,
             KeyRightShift, KeyRightalt, KeyRightmeta,
@@ -1053,6 +1159,139 @@ mod tests {
     };
     use std::cell::Cell;
     use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    /// Undocumented bit Quartz sets on every event created from a source;
+    /// stands in for any non-modifier bit that must survive.
+    const UNRELATED_BIT: u64 = 0x2000_0000;
+    const LEFT_SHIFT_DEVICE_BIT: u64 = 0x0000_0002;
+
+    fn flags(bits: u64) -> CGEventFlags {
+        CGEventFlags::from_bits_retain(bits)
+    }
+
+    fn left_click(x: f64, y: f64, at: Instant) -> Option<PreviousClick> {
+        Some(PreviousClick {
+            button: BTN_LEFT,
+            at,
+            location: CGPoint::new(x, y),
+        })
+    }
+
+    #[test]
+    fn pointer_events_drop_modifiers_inherited_after_a_release() {
+        // A pointer event created just after a forwarded Shift-up can still
+        // inherit Shift (and its device bit) from the session. Posting that
+        // would hold Shift down again system-wide.
+        let stale = flags(
+            CGEventFlags::CGEventFlagShift.bits()
+                | LEFT_SHIFT_DEVICE_BIT
+                | CGEventFlags::CGEventFlagNonCoalesced.bits()
+                | UNRELATED_BIT,
+        );
+
+        assert_eq!(
+            pointer_event_flags(stale, XMods::empty()),
+            flags(CGEventFlags::CGEventFlagNonCoalesced.bits() | UNRELATED_BIT),
+        );
+    }
+
+    #[test]
+    fn pointer_events_carry_the_tracked_held_modifiers() {
+        let tracked = XMods::ShiftMask | XMods::ControlMask | XMods::Mod4Mask | XMods::Mod5Mask;
+
+        assert_eq!(
+            pointer_event_flags(flags(UNRELATED_BIT), tracked),
+            flags(
+                UNRELATED_BIT
+                    | CGEventFlags::CGEventFlagShift.bits()
+                    | CGEventFlags::CGEventFlagControl.bits()
+                    | CGEventFlags::CGEventFlagCommand.bits()
+                    | CGEventFlags::CGEventFlagAlternate.bits()
+            ),
+        );
+    }
+
+    #[test]
+    fn pointer_events_leave_caps_lock_and_fn_to_the_system() {
+        let inherited = CGEventFlags::CGEventFlagAlphaShift | CGEventFlags::CGEventFlagSecondaryFn;
+        assert_eq!(pointer_event_flags(inherited, XMods::empty()), inherited);
+        assert_eq!(
+            pointer_event_flags(CGEventFlags::empty(), XMods::LockMask),
+            CGEventFlags::empty(),
+        );
+    }
+
+    #[test]
+    fn jitter_between_presses_still_makes_a_double_click() {
+        let t0 = Instant::now();
+        // Forwarded motion between the presses no longer resets the count.
+        assert!(!ends_click_chain(&PointerEvent::Motion {
+            time: 0,
+            dx: 1.0,
+            dy: -2.0,
+        }));
+
+        let second = next_click_state(
+            left_click(100.0, 100.0, t0),
+            1,
+            BTN_LEFT,
+            CGPoint::new(102.0, 98.0),
+            t0 + Duration::from_millis(150),
+        );
+        assert_eq!(second, 2);
+
+        let third = next_click_state(
+            left_click(102.0, 98.0, t0 + Duration::from_millis(150)),
+            second,
+            BTN_LEFT,
+            CGPoint::new(101.0, 99.0),
+            t0 + Duration::from_millis(300),
+        );
+        assert_eq!(third, 3);
+    }
+
+    #[test]
+    fn a_far_late_or_different_press_starts_a_new_click() {
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_millis(150);
+        let previous = left_click(100.0, 100.0, t0);
+
+        let far = CGPoint::new(100.0 + DOUBLE_CLICK_SLOP + 1.0, 100.0);
+        assert_eq!(next_click_state(previous, 1, BTN_LEFT, far, soon), 1);
+
+        let here = CGPoint::new(100.0, 100.0);
+        let late = t0 + DOUBLE_CLICK_INTERVAL;
+        assert_eq!(next_click_state(previous, 1, BTN_LEFT, here, late), 1);
+        assert_eq!(next_click_state(previous, 1, BTN_RIGHT, here, soon), 1);
+        assert_eq!(next_click_state(None, 1, BTN_LEFT, here, soon), 1);
+    }
+
+    #[test]
+    fn scrolling_ends_a_click_chain() {
+        assert!(ends_click_chain(&PointerEvent::Axis {
+            time: 0,
+            axis: 0,
+            value: 12.0,
+            momentum: false,
+        }));
+        assert!(ends_click_chain(&PointerEvent::AxisDiscrete120 {
+            axis: 0,
+            value: 120,
+        }));
+        // The consume loop resets the count to zero on scroll.
+        let t0 = Instant::now();
+        assert_eq!(
+            next_click_state(
+                left_click(100.0, 100.0, t0),
+                0,
+                BTN_LEFT,
+                CGPoint::new(100.0, 100.0),
+                t0 + Duration::from_millis(150),
+            ),
+            1
+        );
+    }
 
     #[test]
     fn union_to_global_is_identity_when_the_primary_is_top_left() {
