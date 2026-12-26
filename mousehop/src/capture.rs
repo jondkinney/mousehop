@@ -89,6 +89,7 @@ enum CaptureRequest {
         CaptureType,
         bool,
         Option<CrossingModifier>,
+        Option<(i32, i32)>,
     ),
     /// destory a capture client
     Destroy(CaptureHandle),
@@ -174,6 +175,7 @@ impl Capture {
         capture_type: CaptureType,
         command_as_ctrl: bool,
         crossing_modifier: Option<CrossingModifier>,
+        cross_axis_range: Option<(i32, i32)>,
     ) {
         let pos = to_capture_pos(pos);
         self.request_tx
@@ -183,6 +185,7 @@ impl Capture {
                 capture_type,
                 command_as_ctrl,
                 crossing_modifier,
+                cross_axis_range,
             ))
             .expect("channel closed");
     }
@@ -563,6 +566,8 @@ struct CaptureRegistration {
     capture_type: CaptureType,
     command_as_ctrl: bool,
     crossing_modifier: Option<CrossingModifier>,
+    /// Host cross-axis range the leave/return fractions are measured over.
+    cross_axis_range: Option<(i32, i32)>,
 }
 
 struct CaptureTask {
@@ -679,6 +684,7 @@ impl CaptureTask {
             capture_type,
             command_as_ctrl,
             crossing_modifier,
+            cross_axis_range: None,
         });
     }
 
@@ -779,6 +785,23 @@ impl CaptureTask {
             .find(|capture| capture.handle == handle)
         {
             capture.crossing_modifier = modifier;
+        }
+    }
+
+    fn cross_axis_range_at(&self, pos: Position) -> Option<(i32, i32)> {
+        self.captures
+            .iter()
+            .find(|capture| capture.pos == pos && capture.capture_type == CaptureType::Default)
+            .and_then(|capture| capture.cross_axis_range)
+    }
+
+    fn set_cross_axis_range(&mut self, handle: CaptureHandle, range: Option<(i32, i32)>) {
+        if let Some(capture) = self
+            .captures
+            .iter_mut()
+            .find(|capture| capture.handle == handle)
+        {
+            capture.cross_axis_range = range;
         }
     }
 
@@ -948,8 +971,16 @@ impl CaptureTask {
                 tokio::select! {
                     r = self.request_rx.recv() => match r.expect("channel closed") {
                         CaptureRequest::Reenable => break,
-                        CaptureRequest::Create(h, p, t, command_as_ctrl, crossing_modifier) => {
-                            self.add_capture(h, p, t, command_as_ctrl, crossing_modifier)
+                        CaptureRequest::Create(
+                            h,
+                            p,
+                            t,
+                            command_as_ctrl,
+                            crossing_modifier,
+                            cross_axis_range,
+                        ) => {
+                            self.add_capture(h, p, t, command_as_ctrl, crossing_modifier);
+                            self.set_cross_axis_range(h, cross_axis_range);
                         }
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
                         CaptureRequest::ReleaseForHandover(completion) => {
@@ -1054,6 +1085,7 @@ impl CaptureTask {
             capture
                 .set_crossing_modifier(pos, self.crossing_modifier_at(pos))
                 .await?;
+            capture.set_cross_axis_range(pos, self.cross_axis_range_at(pos));
         }
         Ok(())
     }
@@ -1390,12 +1422,21 @@ impl CaptureTask {
                         let _ = completion.send(result.is_ok());
                         result?;
                     },
-                    CaptureRequest::Create(h, p, t, command_as_ctrl, crossing_modifier) => {
+                    CaptureRequest::Create(
+                        h,
+                        p,
+                        t,
+                        command_as_ctrl,
+                        crossing_modifier,
+                        cross_axis_range,
+                    ) => {
                         self.add_capture(h, p, t, command_as_ctrl, crossing_modifier);
+                        self.set_cross_axis_range(h, cross_axis_range);
                         capture.create(h, p).await?;
                         capture
                             .set_crossing_modifier(p, self.crossing_modifier_at(p))
                             .await?;
+                        capture.set_cross_axis_range(p, self.cross_axis_range_at(p));
                     }
                     CaptureRequest::Destroy(h) => {
                         let removed_type = self.get_type(h);
@@ -1420,6 +1461,7 @@ impl CaptureTask {
                         capture
                             .set_crossing_modifier(pos, self.crossing_modifier_at(pos))
                             .await?;
+                        capture.set_cross_axis_range(pos, self.cross_axis_range_at(pos));
                         if self.should_clear_peer_metadata_after_removal(pos, removed_type) {
                             // An EnterOnly registration can remain on the same
                             // edge after its outgoing Default peer is replaced;
@@ -2456,6 +2498,20 @@ mod command_ctrl_tests {
         assert_eq!(task.crossing_modifier(7), Some(CrossingModifier::Super));
         task.set_crossing_modifier(7, None);
         assert_eq!(task.crossing_modifier(7), None);
+    }
+
+    #[test]
+    fn cross_axis_range_follows_the_default_capture_at_an_edge() {
+        let mut task = capture_task(None);
+        task.add_capture(7, Position::Right, CaptureType::Default, false, None);
+        task.add_capture(8, Position::Right, CaptureType::EnterOnly, false, None);
+        task.set_cross_axis_range(8, Some((100, 200)));
+        assert_eq!(task.cross_axis_range_at(Position::Right), None);
+
+        task.set_cross_axis_range(7, Some((0, 900)));
+        assert_eq!(task.cross_axis_range_at(Position::Right), Some((0, 900)));
+        task.remove_capture(7);
+        assert_eq!(task.cross_axis_range_at(Position::Right), None);
     }
 
     fn modifiers(depressed: u32) -> Event {

@@ -287,6 +287,8 @@ enum EmulationRequest {
     /// change, and whenever the user adjusts a peer's natural-scroll
     /// or sensitivity from the GUI.
     SetIncomingPeers(HashMap<String, IncomingPeerConfig>),
+    /// Replace the per-edge cross-axis ranges used for landing warps.
+    SetCrossAxisRanges(HashMap<mousehop_ipc::Position, (i32, i32)>),
     Terminate,
 }
 
@@ -305,6 +307,7 @@ impl Emulation {
             event_tx,
             addr_to_fingerprint: HashMap::new(),
             incoming_peers: HashMap::new(),
+            cross_axis_ranges: HashMap::new(),
             locked_hosts: HashSet::new(),
             latest_host_input_states: HashMap::new(),
         };
@@ -353,6 +356,18 @@ impl Emulation {
             .expect("channel closed")
     }
 
+    /// Push the cross-axis ranges of the active clients, keyed by position.
+    /// A peer entering on one of those edges lands at its fraction of the
+    /// range rather than of the whole display union.
+    pub(crate) fn set_cross_axis_ranges(
+        &self,
+        ranges: HashMap<mousehop_ipc::Position, (i32, i32)>,
+    ) {
+        self.request_tx
+            .send(EmulationRequest::SetCrossAxisRanges(ranges))
+            .expect("channel closed")
+    }
+
     pub(crate) async fn event(&mut self) -> EmulationEvent {
         self.event_rx.recv().await.expect("channel closed")
     }
@@ -382,6 +397,10 @@ struct ListenTask {
     /// and on `SetIncomingPeers` to build the per-handle
     /// `ReceivePostProcessing` snapshots that go into InputEmulation.
     incoming_peers: HashMap<String, IncomingPeerConfig>,
+    /// Cross-axis ranges of the active outgoing clients, keyed by the edge
+    /// they sit on. Applied to the landing warp of a peer entering on that
+    /// edge. Pushed by Service whenever the active clients change.
+    cross_axis_ranges: HashMap<mousehop_ipc::Position, (i32, i32)>,
     /// Peers that have authoritatively reported themselves locked. Input from
     /// these addresses is dropped until a confirmed unlock, guarding against
     /// queued/reordered datagrams after the sender released capture.
@@ -393,6 +412,10 @@ struct ListenTask {
 }
 
 impl ListenTask {
+    fn cross_axis_range(&self, pos: Position) -> Option<(i32, i32)> {
+        self.cross_axis_ranges.get(&to_ipc_pos(pos)).copied()
+    }
+
     fn post_processing_for_addr(&self, addr: SocketAddr) -> ReceivePostProcessing {
         self.addr_to_fingerprint
             .get(&addr)
@@ -667,9 +690,14 @@ impl ListenTask {
                                 self.emulation_proxy.remove(addr);
                                 let (layout, warp) = if let Some(cross_fraction) = cross_fraction {
                                     let edge = entry_edge(pos);
+                                    let cross_range = self.cross_axis_range(pos);
                                     match self
                                         .emulation_proxy
-                                        .warp_cursor_to_edge(edge, f64::from(cross_fraction))
+                                        .warp_cursor_to_edge(
+                                            edge,
+                                            f64::from(cross_fraction),
+                                            cross_range,
+                                        )
                                         .await
                                     {
                                         Some(EdgeWarpOutcome::Applied(layout)) => {
@@ -987,9 +1015,14 @@ impl ListenTask {
                                     log::info!(
                                         "[cursor-pos] recv pos={pos:?} nx={nx:.3} ny={ny:.3} — projecting onto {edge:?} display contour"
                                     );
+                                    let cross_range = self.cross_axis_range(pos);
                                     let _ = self
                                         .emulation_proxy
-                                        .warp_cursor_to_edge(edge, f64::from(cross_fraction))
+                                        .warp_cursor_to_edge(
+                                            edge,
+                                            f64::from(cross_fraction),
+                                            cross_range,
+                                        )
                                         .await;
                                 }
                             }
@@ -1111,6 +1144,9 @@ impl ListenTask {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
                         self.event_tx.send(EmulationEvent::PortChanged(result)).expect("channel closed");
+                    }
+                    EmulationRequest::SetCrossAxisRanges(ranges) => {
+                        self.cross_axis_ranges = ranges;
                     }
                     EmulationRequest::SetIncomingPeers(peers) => {
                         self.incoming_peers = peers;
@@ -1300,8 +1336,14 @@ enum ProxyRequest {
     Reenable,
     /// Warp the local cursor to an absolute position. Used on
     /// `Enter` to seat the cursor at the entry edge so the
-    /// capturing peer's wall-press model is synchronized.
-    WarpToEdge(DisplayEdge, f64, oneshot::Sender<Option<EdgeWarpOutcome>>),
+    /// capturing peer's wall-press model is synchronized. The optional
+    /// range is the configured cross-axis range for that edge.
+    WarpToEdge(
+        DisplayEdge,
+        f64,
+        Option<(i32, i32)>,
+        oneshot::Sender<Option<EdgeWarpOutcome>>,
+    ),
     /// Query and cache a fresh topology snapshot on the emulation task. Entry
     /// metadata uses this instead of the periodic cache so a hotplug cannot
     /// split cursor placement and advertised geometry across generations.
@@ -1363,6 +1405,7 @@ impl EmulationProxy {
         &self,
         edge: DisplayEdge,
         cross_fraction: f64,
+        cross_range: Option<(i32, i32)>,
     ) -> Option<EdgeWarpOutcome> {
         if !self.emulation_active.get() {
             return None;
@@ -1370,7 +1413,12 @@ impl EmulationProxy {
         let (completion, completed) = oneshot::channel();
         if self
             .request_tx
-            .send(ProxyRequest::WarpToEdge(edge, cross_fraction, completion))
+            .send(ProxyRequest::WarpToEdge(
+                edge,
+                cross_fraction,
+                cross_range,
+                completion,
+            ))
             .is_err()
         {
             return None;
@@ -1501,7 +1549,7 @@ impl EmulationTask {
                     ProxyRequest::Forget(addr) => {
                         forget_peer_state(&mut self.handles, &mut self.post_processing, addr);
                     }
-                    ProxyRequest::WarpToEdge(_, _, completion) => {
+                    ProxyRequest::WarpToEdge(_, _, _, completion) => {
                         let _ = completion.send(None);
                     }
                     ProxyRequest::RefreshDisplayLayout(completion) => {
@@ -1685,8 +1733,10 @@ impl EmulationTask {
                             emulation.destroy(handle).await;
                         }
                     }
-                    ProxyRequest::WarpToEdge(edge, cross_fraction, completion) => {
-                        let result = emulation.warp_cursor_to_edge(edge, cross_fraction).await;
+                    ProxyRequest::WarpToEdge(edge, cross_fraction, cross_range, completion) => {
+                        let result = emulation
+                            .warp_cursor_to_edge(edge, cross_fraction, cross_range)
+                            .await;
                         let outcome = match result {
                             Ok(EdgeWarpOutcome::Applied(layout)) => {
                                 // Preserve the exact snapshot used to calculate
@@ -1754,7 +1804,7 @@ async fn wait_for_termination(
             ProxyRequest::Forget(addr) => {
                 forget_peer_state(handles, post_processing, addr);
             }
-            ProxyRequest::WarpToEdge(_, _, completion) => {
+            ProxyRequest::WarpToEdge(_, _, _, completion) => {
                 let _ = completion.send(None);
             }
             ProxyRequest::RefreshDisplayLayout(completion) => {

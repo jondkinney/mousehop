@@ -125,6 +125,11 @@ struct TomlClient {
     /// re-enabling the gate does not lose the user's selection.
     #[serde(default)]
     crossing_modifier: Option<CrossingModifier>,
+    /// Optional `[start, end]` cross-axis range in this host's global display
+    /// coordinates along the edge facing the client. Absent in legacy configs,
+    /// which keeps measuring crossings over the whole display union.
+    #[serde(default)]
+    cross_axis_range: Option<(i32, i32)>,
 }
 
 impl ConfigToml {
@@ -349,6 +354,7 @@ pub struct ConfigClient {
     pub command_as_ctrl: bool,
     pub require_crossing_modifier: bool,
     pub crossing_modifier: CrossingModifier,
+    pub cross_axis_range: Option<(i32, i32)>,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -365,6 +371,15 @@ impl From<TomlClient> for ConfigClient {
         let command_as_ctrl = toml.command_as_ctrl.unwrap_or(false);
         let require_crossing_modifier = toml.require_crossing_modifier.unwrap_or(false);
         let crossing_modifier = toml.crossing_modifier.unwrap_or_default();
+        let cross_axis_range = match toml.cross_axis_range {
+            Some((start, end)) if end <= start => {
+                log::warn!(
+                    "ignoring cross_axis_range = [{start}, {end}] of the {pos} client: end must be greater than start"
+                );
+                None
+            }
+            range => range,
+        };
         Self {
             ips,
             hostname,
@@ -378,6 +393,7 @@ impl From<TomlClient> for ConfigClient {
             command_as_ctrl,
             require_crossing_modifier,
             crossing_modifier,
+            cross_axis_range,
         }
     }
 }
@@ -439,6 +455,7 @@ impl From<ConfigClient> for TomlClient {
             command_as_ctrl,
             require_crossing_modifier,
             crossing_modifier,
+            cross_axis_range: client.cross_axis_range,
         }
     }
 }
@@ -798,6 +815,7 @@ mod connection_mode_tests {
             command_as_ctrl: false,
             require_crossing_modifier: false,
             crossing_modifier: CrossingModifier::default(),
+            cross_axis_range: None,
         }
     }
 
@@ -918,5 +936,34 @@ mod connection_mode_tests {
         let disabled: TomlClient = back.into();
         assert_eq!(disabled.require_crossing_modifier, None);
         assert_eq!(disabled.crossing_modifier, Some(CrossingModifier::Alt));
+    }
+
+    #[test]
+    fn cross_axis_range_parses_roundtrips_and_rejects_empty_ranges() {
+        let parsed: TomlClient = toml::from_str(
+            r#"
+            hostname = "host.local"
+            position = "right"
+            cross_axis_range = [0, 900]
+            "#,
+        )
+        .expect("parse client with cross_axis_range");
+        let client: ConfigClient = parsed.into();
+        assert_eq!(client.cross_axis_range, Some((0, 900)));
+
+        let toml: TomlClient = client.into();
+        let serialized = toml_edit::ser::to_string_pretty(&toml).expect("serialize client");
+        let reloaded: TomlClient = toml::from_str(&serialized).expect("reload client");
+        assert_eq!(reloaded.cross_axis_range, Some((0, 900)));
+
+        for invalid in ["[900, 0]", "[900, 900]"] {
+            let parsed: TomlClient = toml::from_str(&format!("cross_axis_range = {invalid}"))
+                .expect("parse client with an empty range");
+            let client: ConfigClient = parsed.into();
+            assert_eq!(client.cross_axis_range, None, "{invalid} must be ignored");
+        }
+
+        let unset: TomlClient = client_with(ConnectionMode::default(), HashMap::new()).into();
+        assert_eq!(unset.cross_axis_range, None);
     }
 }

@@ -51,13 +51,19 @@ pub enum EdgeWarpOutcome {
     Unsupported,
 }
 
+/// Projects `cross_fraction` onto `edge`, measured over the half-open
+/// cross-axis `range` when one is given and it overlaps the layout, otherwise
+/// over the bounding union.
 fn edge_warp_projection(
     layout: &DisplayLayout,
     edge: DisplayEdge,
     cross_fraction: f64,
+    range: Option<(i32, i32)>,
 ) -> Option<((i32, i32), (i32, i32))> {
     let bounds = layout.bounds()?;
-    let global = layout.project_fraction(edge, cross_fraction)?;
+    let global = range
+        .and_then(|range| layout.project_fraction_in_range(edge, cross_fraction, range))
+        .or_else(|| layout.project_fraction(edge, cross_fraction))?;
     let origin = bounds.origin();
     let relative = (
         i32::try_from(i64::from(global.0) - i64::from(origin.0)).ok()?,
@@ -354,11 +360,14 @@ impl InputEmulation {
     /// Warp to the actual exposed contour on `edge`, preserving the
     /// normalized position along its cross axis. Unlike a rectangular
     /// bounding-box warp, this cannot land in the empty corner of a stepped
-    /// multi-monitor layout.
+    /// multi-monitor layout. `cross_range`, a half-open `start..end` in layout
+    /// coordinates, measures the fraction over that range instead of the
+    /// bounding union while the two overlap.
     pub async fn warp_cursor_to_edge(
         &mut self,
         edge: DisplayEdge,
         cross_fraction: f64,
+        cross_range: Option<(i32, i32)>,
     ) -> Result<EdgeWarpOutcome, EmulationError> {
         if !self.emulation.supports_edge_warp() {
             return Ok(EdgeWarpOutcome::Unsupported);
@@ -368,7 +377,7 @@ impl InputEmulation {
             .display_layout()
             .ok_or(EmulationError::DisplayTopologyUnavailable)?;
         let Some(((global_x, global_y), (x, y))) =
-            edge_warp_projection(&layout, edge, cross_fraction)
+            edge_warp_projection(&layout, edge, cross_fraction, cross_range)
         else {
             return Err(EmulationError::DisplayTopologyUnavailable);
         };
@@ -506,22 +515,41 @@ mod display_tests {
             (836, 1728, 1280, 360),
         ]);
         assert_eq!(
-            edge_warp_projection(&linux, DisplayEdge::Right, 500.5 / 2088.0),
+            edge_warp_projection(&linux, DisplayEdge::Right, 500.5 / 2088.0, None),
             Some(((3071, 500), (4095, 500))),
         );
         assert_eq!(
-            edge_warp_projection(&linux, DisplayEdge::Right, 1800.5 / 2088.0),
+            edge_warp_projection(&linux, DisplayEdge::Right, 1800.5 / 2088.0, None),
             Some(((2115, 1800), (3139, 1800))),
         );
 
         let mac = DisplayLayout::new([(0, 0, 3072, 1728), (-1728, 0, 1728, 1117)]);
         assert_eq!(
-            edge_warp_projection(&mac, DisplayEdge::Left, 500.5 / 1728.0),
+            edge_warp_projection(&mac, DisplayEdge::Left, 500.5 / 1728.0, None),
             Some(((-1728, 500), (0, 500))),
         );
         assert_eq!(
-            edge_warp_projection(&mac, DisplayEdge::Left, 1500.5 / 1728.0),
+            edge_warp_projection(&mac, DisplayEdge::Left, 1500.5 / 1728.0, None),
             Some(((0, 1500), (1728, 1500))),
+        );
+    }
+
+    #[test]
+    fn ranged_edge_warps_measure_the_fraction_over_the_facing_display() {
+        // External display facing the peer, laptop hanging below it.
+        let layout = DisplayLayout::new([(0, 0, 1600, 900), (-320, 900, 1280, 800)]);
+        assert_eq!(
+            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, Some((0, 900))),
+            Some(((1599, 450), (1919, 450))),
+        );
+        assert_eq!(
+            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, None),
+            Some(((1599, 850), (1919, 850))),
+        );
+        // A range off the layout falls back to the union.
+        assert_eq!(
+            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, Some((2000, 3000))),
+            Some(((1599, 850), (1919, 850))),
         );
     }
 }

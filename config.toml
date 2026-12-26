@@ -21,6 +21,9 @@ hostname = "iridium"
 activate_on_startup = true
 # optional list of (known) ip addresses
 ips = ["192.168.178.156"]
+# optional: measure crossings over this y range of this host's displays
+# (an x range for top/bottom clients) instead of all of them
+# cross_axis_range = [0, 900]
 
 # define a client on the left side with IP address 192.168.178.189
 [[clients]]
