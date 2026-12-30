@@ -97,3 +97,50 @@ pub(crate) fn clamp_to_display_bounds(
     let (min_y, max_y) = (display.top, display.bottom - 1);
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
+
+/// Where Windows leaves the cursor after a move from `prev` to `point`: the low-level hook reports
+/// the unclipped point, but the cursor itself stops at the edge of the display.
+pub(crate) fn settle_point(prev: (i32, i32), point: (i32, i32), displays: &[RECT]) -> (i32, i32) {
+    if in_display_region(point, displays) || !in_display_region(prev, displays) {
+        point
+    } else {
+        clamp_to_display_bounds(displays, prev, point)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DISPLAYS: [RECT; 1] = [RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    }];
+
+    #[test]
+    fn a_continued_push_reaches_the_barrier_again() {
+        let first = (960, 1082);
+        let second = (960, 1081);
+        assert_eq!(
+            entered_barrier((960, 1078), first, &DISPLAYS),
+            Some(Position::Bottom)
+        );
+        // measured from the unclipped point, the second push is not a crossing
+        assert_eq!(entered_barrier(first, second, &DISPLAYS), None);
+        let settled = settle_point((960, 1078), first, &DISPLAYS);
+        assert_eq!(settled, (960, 1079));
+        assert_eq!(
+            entered_barrier(settled, second, &DISPLAYS),
+            Some(Position::Bottom)
+        );
+    }
+
+    #[test]
+    fn only_a_point_pushed_off_a_display_is_clamped() {
+        assert_eq!(settle_point((960, 500), (960, 503), &DISPLAYS), (960, 503));
+        // the previous position is on no display, e.g. after a layout change
+        assert_eq!(settle_point((-5, 1200), (-5, 1203), &DISPLAYS), (-5, 1203));
+    }
+}
