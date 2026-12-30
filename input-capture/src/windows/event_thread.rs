@@ -22,13 +22,13 @@ use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER,
-    WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
+    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WNDPROC, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use input_event::{
@@ -161,6 +161,16 @@ thread_local! {
 /// exceeds `LowLevelHooksTimeout`) and they must be re-installed.
 static HOOK_FIRED: AtomicBool = AtomicBool::new(false);
 
+/// Create the calling thread's message queue. Windows only does so on the
+/// thread's first message-related USER32 call, and until then
+/// `PostThreadMessageW` to it fails with `ERROR_INVALID_THREAD_ID`.
+fn ensure_message_queue() {
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+    }
+}
+
 fn get_msg() -> Option<MSG> {
     unsafe {
         let mut msg = std::mem::zeroed();
@@ -198,6 +208,9 @@ fn start_routine(
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
 ) {
     EVENT_TX.replace(Some(event_tx));
+    /* the id is published for `signal()` to post to, so the queue must
+     * exist first */
+    ensure_message_queue();
     /* communicate thread id */
     {
         let (cnd, mtx) = &*ready;
@@ -839,5 +852,33 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
             log::warn!("unknown mouse event: {w:?}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Post to a thread that has done nothing but run `setup`.
+    fn post_to_new_thread(setup: fn()) -> windows::core::Result<()> {
+        let (id_tx, id_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let thread = thread::spawn(move || {
+            setup();
+            id_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let _ = done_rx.recv();
+        });
+        let id = id_rx.recv().unwrap();
+        let result = unsafe { PostThreadMessageW(id, WM_USER, WPARAM(0), LPARAM(0)) };
+        drop(done_tx);
+        thread.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn a_thread_accepts_messages_once_its_queue_exists() {
+        assert!(post_to_new_thread(|| {}).is_err());
+        assert!(post_to_new_thread(ensure_message_queue).is_ok());
     }
 }
