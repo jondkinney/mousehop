@@ -18,6 +18,7 @@ use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -152,13 +153,22 @@ thread_local! {
     /// watchdog can unhook the stale handle before re-installing.
     static MOUSE_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static KBD_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    /// Events dropped on a full channel since the last watchdog tick. The
+    /// hook procs only count them: writing the log can block on a slow
+    /// console or disk for longer than `LowLevelHooksTimeout`, and the OS
+    /// then removes the hook.
+    static DROPPED_EVENTS: Cell<u64> = const { Cell::new(0) };
+    /// `GetLastInputInfo` tick at the previous watchdog tick.
+    static LAST_INPUT_TICK: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Consecutive watchdog intervals with session input but no hook callback.
+    static SILENT_INTERVALS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Set true by either hook procedure whenever it runs; swapped back
-/// to false by the watchdog timer. While a capture is active, a
-/// full watchdog interval with this still false means the OS has
-/// silently removed the hooks (it does this when a hook proc
-/// exceeds `LowLevelHooksTimeout`) and they must be re-installed.
+/// to false by the watchdog timer. Input in the session during an
+/// interval that leaves this false means the OS has silently removed
+/// the hooks (it does this when a hook proc exceeds
+/// `LowLevelHooksTimeout`) and they must be re-installed.
 static HOOK_FIRED: AtomicBool = AtomicBool::new(false);
 
 fn get_msg() -> Option<MSG> {
@@ -363,25 +373,65 @@ fn uninstall_hooks() {
     }
 }
 
-/// Watchdog tick (`WM_TIMER`). When a capture is active but no hook
-/// callback has fired for a whole interval, the hooks have almost
-/// certainly been removed by the OS — re-install them. When no
-/// capture is active, silence is expected, so this only resets the
-/// flag and waits.
+/// Tick count of the session's most recent input event.
+fn last_input_tick() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe { GetLastInputInfo(&mut info) }
+        .as_bool()
+        .then_some(info.dwTime)
+}
+
+/// Number of consecutive silent intervals after one more watchdog tick.
+/// An interval is silent when the session saw input that the hooks did not.
+/// While locked, input goes to the secure desktop and never reaches them.
+fn silent_intervals(previous: u32, hook_fired: bool, saw_input: bool, locked: bool) -> u32 {
+    if hook_fired || !saw_input || locked {
+        0
+    } else {
+        previous + 1
+    }
+}
+
+/// Watchdog tick (`WM_TIMER`). Reports dropped events, and re-installs the
+/// hooks when the session received input but no hook callback fired: the OS
+/// has almost certainly removed them. Silence without input is just an idle
+/// user. One such interval is enough during a capture, where input is
+/// going to the wrong machine; otherwise wait for a second one.
 fn hook_watchdog_tick() {
-    if ACTIVE_CLIENT.get().is_none() {
-        HOOK_FIRED.store(false, Ordering::Relaxed);
+    let dropped = DROPPED_EVENTS.take();
+    if dropped > 0 {
+        log::warn!("forwarding channel full — dropped {dropped} captured events");
+    }
+
+    let fired = HOOK_FIRED.swap(false, Ordering::Relaxed);
+    let tick = last_input_tick();
+    let previous_tick = LAST_INPUT_TICK.replace(tick);
+    let saw_input = tick.is_some() && previous_tick.is_some() && tick != previous_tick;
+    let silent = silent_intervals(SILENT_INTERVALS.get(), fired, saw_input, HOST_LOCKED.get());
+    let needed = if ACTIVE_CLIENT.get().is_some() { 1 } else { 2 };
+    if silent < needed {
+        SILENT_INTERVALS.set(silent);
         return;
     }
-    if !HOOK_FIRED.swap(false, Ordering::Relaxed) {
-        log::warn!(
-            "no input-hook callbacks during active capture — hooks presumed removed by the OS; re-installing"
-        );
-        uninstall_hooks();
-        match install_hooks() {
-            Ok(()) => log::warn!("re-installed low-level input hooks"),
-            Err(e) => log::error!("failed to re-install low-level input hooks: {e:?}"),
-        }
+    SILENT_INTERVALS.set(0);
+
+    log::warn!(
+        "session input without input-hook callbacks — hooks presumed removed by the OS; re-installing"
+    );
+    uninstall_hooks();
+    match install_hooks() {
+        Ok(()) => log::warn!("re-installed low-level input hooks"),
+        Err(e) => log::error!("failed to re-install low-level input hooks: {e:?}"),
+    }
+}
+
+/// Send from inside a hook proc, counting a drop instead of logging it.
+fn send_or_count_drop(pos: Position, event: CaptureEvent) {
+    if try_send_event(pos, event).is_err() {
+        DROPPED_EVENTS.set(DROPPED_EVENTS.get() + 1);
     }
 }
 
@@ -446,22 +496,18 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
      * try_send it instead. With the deep channel a drop here is
      * essentially impossible; if it ever happens it means ~1024
      * events are already backlogged, in which case blocking would
-     * be far worse than a logged drop. */
+     * be far worse than a counted drop. */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
     let active = ACTIVE_CLIENT.get().expect("active client");
-    if let Err(e) = try_send_event(
+    send_or_count_drop(
         active,
         CaptureEvent::Begin {
             cursor: None,
             normalized_cursor: None,
         },
-    ) {
-        log::error!("forwarding channel full — dropped capture-begin event: {e}");
-    }
+    );
     for event in host_modifier_snapshot() {
-        if let Err(e) = try_send_event(active, event) {
-            log::error!("forwarding channel full — dropped modifier snapshot: {e}");
-        }
+        send_or_count_drop(active, event);
     }
 
     ret
@@ -487,9 +533,7 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     };
 
     /* notify mainthread (drop events if sending too fast) */
-    if let Err(e) = try_send_event(pos, CaptureEvent::Input(Event::Pointer(pointer_event))) {
-        log::warn!("e: {e}");
-    }
+    send_or_count_drop(pos, CaptureEvent::Input(Event::Pointer(pointer_event)));
 
     /* don't pass event to applications */
     LRESULT(1)
@@ -508,9 +552,7 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         return CallNextHookEx(None, ncode, wparam, lparam);
     };
 
-    if let Err(e) = try_send_event(client, CaptureEvent::Input(Event::Keyboard(key_event))) {
-        log::warn!("e: {e}");
-    }
+    send_or_count_drop(client, CaptureEvent::Input(Event::Keyboard(key_event)));
 
     /* don't pass event to applications */
     LRESULT(1)
@@ -839,5 +881,30 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
             log::warn!("unknown mouse event: {w:?}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_channel_counts_drops() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        EVENT_TX.replace(Some(tx));
+        for _ in 0..3 {
+            send_or_count_drop(Position::Left, CaptureEvent::AutoRelease);
+        }
+        assert_eq!(DROPPED_EVENTS.take(), 2);
+    }
+
+    #[test]
+    fn only_input_the_hooks_missed_counts_as_silence() {
+        assert_eq!(silent_intervals(0, false, true, false), 1);
+        assert_eq!(silent_intervals(1, false, true, false), 2);
+        // hooks alive, user idle, or session locked
+        assert_eq!(silent_intervals(1, true, true, false), 0);
+        assert_eq!(silent_intervals(1, false, false, false), 0);
+        assert_eq!(silent_intervals(1, false, true, true), 0);
     }
 }
