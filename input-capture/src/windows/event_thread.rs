@@ -18,6 +18,9 @@ use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+};
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -160,6 +163,34 @@ thread_local! {
 /// silently removed the hooks (it does this when a hook proc
 /// exceeds `LowLevelHooksTimeout`) and they must be re-installed.
 static HOOK_FIRED: AtomicBool = AtomicBool::new(false);
+
+/// Whether Windows considers a virtual key or mouse button held. A low-level
+/// hook runs before this state is updated, so inside one it does not yet
+/// include the event being handled.
+fn windows_holds(vk: u32) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+/// Virtual key of the button a mouse message releases, if it releases one.
+fn released_button(message: u32, mouse_data: u32) -> Option<u32> {
+    let vk = match message {
+        WM_LBUTTONUP => VK_LBUTTON,
+        WM_RBUTTONUP => VK_RBUTTON,
+        WM_MBUTTONUP => VK_MBUTTON,
+        WM_XBUTTONUP => match mouse_data >> 16 {
+            1 => VK_XBUTTON1,
+            2 => VK_XBUTTON2,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(u32::from(vk.0))
+}
+
+/// Virtual key a keyboard message releases, if it releases one.
+fn released_key(message: u32, vk: u32) -> Option<u32> {
+    matches!(message, WM_KEYUP | WM_SYSKEYUP).then_some(vk)
+}
 
 fn get_msg() -> Option<MSG> {
     unsafe {
@@ -481,6 +512,14 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         return LRESULT(1);
     };
 
+    /* the button went down before the crossing, so its release belongs to
+     * this host: swallowing it would leave the button stuck here, and the
+     * peer never saw it pressed */
+    let mouse_data = (*(lparam.0 as *const MSLLHOOKSTRUCT)).mouseData;
+    if released_button(wparam.0 as u32, mouse_data).is_some_and(windows_holds) {
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
+
     /* convert to mousehop event */
     let Some(pointer_event) = to_mouse_event(wparam, lparam) else {
         return LRESULT(1);
@@ -510,6 +549,13 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 
     if let Err(e) = try_send_event(client, CaptureEvent::Input(Event::Keyboard(key_event))) {
         log::warn!("e: {e}");
+    }
+
+    /* likewise for a key held into the crossing, except that the peer also
+     * needs the release: held modifiers are replayed there on entry */
+    let vk = (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode;
+    if released_key(wparam.0 as u32, vk).is_some_and(windows_holds) {
+        return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
     /* don't pass event to applications */
@@ -839,5 +885,36 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
             log::warn!("unknown mouse event: {w:?}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_releases_map_to_their_virtual_key() {
+        let released = |message, data| released_button(message, data);
+        assert_eq!(released(WM_LBUTTONUP, 0), Some(0x01));
+        assert_eq!(released(WM_RBUTTONUP, 0), Some(0x02));
+        assert_eq!(released(WM_MBUTTONUP, 0), Some(0x04));
+        assert_eq!(released(WM_XBUTTONUP, 1 << 16), Some(0x05));
+        assert_eq!(released(WM_XBUTTONUP, 2 << 16), Some(0x06));
+        assert_eq!(released(WM_XBUTTONUP, 0), None);
+    }
+
+    #[test]
+    fn presses_motion_and_scrolling_release_nothing() {
+        for message in [WM_LBUTTONDOWN, WM_XBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL] {
+            assert_eq!(released_button(message, 1 << 16), None);
+        }
+        assert_eq!(released_key(WM_KEYDOWN, 0xA2), None);
+        assert_eq!(released_key(WM_SYSKEYDOWN, 0xA4), None);
+    }
+
+    #[test]
+    fn key_releases_keep_their_virtual_key() {
+        assert_eq!(released_key(WM_KEYUP, 0xA2), Some(0xA2));
+        assert_eq!(released_key(WM_SYSKEYUP, 0xA4), Some(0xA4));
     }
 }
