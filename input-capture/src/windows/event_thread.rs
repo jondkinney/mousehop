@@ -392,7 +392,15 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     let mouse_low_level: MSLLHOOKSTRUCT = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
     let curr_pos = (mouse_low_level.pt.x, mouse_low_level.pt.y);
     let prev_pos = PREV_POS.get().unwrap_or(curr_pos);
-    PREV_POS.replace(Some(curr_pos));
+    /* remember where the cursor stops, not the unclipped point: from a
+     * point past the edge, a continued push could never cross again if
+     * the first one was not taken (no session yet, crossing modifier not
+     * held, ...) */
+    let settled = DISPLAYS.with_borrow_mut(|(displays, generation)| {
+        update_display_regions(displays, generation);
+        display_util::settle_point(prev_pos, curr_pos, displays)
+    });
+    PREV_POS.replace(Some(settled));
 
     /* next event is the first actual event */
     let ret = ACTIVE_CLIENT.get().is_some();
@@ -411,10 +419,8 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     }
 
     /* check if a client was activated */
-    let entered = DISPLAYS.with_borrow_mut(|(displays, generation)| {
-        update_display_regions(displays, generation);
-        display_util::entered_barrier(prev_pos, curr_pos, displays)
-    });
+    let entered = DISPLAYS
+        .with_borrow(|(displays, _)| display_util::entered_barrier(prev_pos, curr_pos, displays));
 
     let Some(pos) = entered else {
         return ret;
