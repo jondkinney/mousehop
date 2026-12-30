@@ -6,6 +6,7 @@ use input_event::{
 
 use async_trait::async_trait;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ops::BitOrAssign;
 use std::time::Duration;
@@ -85,6 +86,12 @@ pub(crate) struct WindowsEmulation {
     /// could mix two arrangements while displays are being
     /// rearranged.
     virtual_screen_origin: Cell<Option<(i32, i32)>>,
+    /// Buttons pressed through this backend and not yet released, so
+    /// that `destroy` / `terminate` can release them if the peer's
+    /// release never arrives.
+    pressed_buttons: HashSet<u32>,
+    /// `send_mouse_input`, replaced by a recorder in tests.
+    send_mouse: fn(MOUSEINPUT),
 }
 
 impl WindowsEmulation {
@@ -92,7 +99,30 @@ impl WindowsEmulation {
         Ok(Self {
             repeat_task: None,
             virtual_screen_origin: Cell::new(None),
+            pressed_buttons: HashSet::new(),
+            send_mouse: send_mouse_input,
         })
+    }
+
+    fn mouse_button(&mut self, button: u32, state: u32) {
+        let Some(mi) = button_input(button, state) else {
+            return;
+        };
+        (self.send_mouse)(mi);
+        if state == 0 {
+            self.pressed_buttons.remove(&button);
+        } else {
+            self.pressed_buttons.insert(button);
+        }
+    }
+
+    fn release_tracked_buttons(&mut self) {
+        let mut pressed = self.pressed_buttons.iter().copied().collect::<Vec<_>>();
+        pressed.sort_unstable();
+        for button in pressed {
+            log::warn!("releasing stuck mouse button: {button}");
+            self.mouse_button(button, 0);
+        }
     }
 }
 
@@ -108,7 +138,7 @@ impl Emulation for WindowsEmulation {
                     time: _,
                     button,
                     state,
-                } => mouse_button(button, state),
+                } => self.mouse_button(button, state),
                 PointerEvent::Axis { axis, value, .. } => scroll(axis, value as i32),
                 PointerEvent::AxisDiscrete120 { axis, value } => scroll(axis, value),
             },
@@ -139,9 +169,13 @@ impl Emulation for WindowsEmulation {
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {}
+    async fn destroy(&mut self, _handle: EmulationHandle) {
+        self.release_tracked_buttons();
+    }
 
-    async fn terminate(&mut self) {}
+    async fn terminate(&mut self) {
+        self.release_tracked_buttons();
+    }
 
     fn display_bounds(&mut self) -> Option<(u32, u32)> {
         // Virtual-screen metrics cover the union of every monitor
@@ -270,7 +304,9 @@ fn rel_mouse(dx: i32, dy: i32) {
     send_mouse_input(mi);
 }
 
-fn mouse_button(button: u32, state: u32) {
+/// The input for a button transition, or `None` for a button or state that
+/// Windows has no equivalent of.
+fn button_input(button: u32, state: u32) -> Option<MOUSEINPUT> {
     let dw_flags = match state {
         0 => match button {
             BTN_LEFT => MOUSEEVENTF_LEFTUP,
@@ -278,7 +314,7 @@ fn mouse_button(button: u32, state: u32) {
             BTN_MIDDLE => MOUSEEVENTF_MIDDLEUP,
             BTN_BACK => MOUSEEVENTF_XUP,
             BTN_FORWARD => MOUSEEVENTF_XUP,
-            _ => return,
+            _ => return None,
         },
         1 => match button {
             BTN_LEFT => MOUSEEVENTF_LEFTDOWN,
@@ -286,24 +322,23 @@ fn mouse_button(button: u32, state: u32) {
             BTN_MIDDLE => MOUSEEVENTF_MIDDLEDOWN,
             BTN_BACK => MOUSEEVENTF_XDOWN,
             BTN_FORWARD => MOUSEEVENTF_XDOWN,
-            _ => return,
+            _ => return None,
         },
-        _ => return,
+        _ => return None,
     };
     let mouse_data = match button {
         BTN_BACK => XBUTTON1 as u32,
         BTN_FORWARD => XBUTTON2 as u32,
         _ => 0,
     };
-    let mi = MOUSEINPUT {
+    Some(MOUSEINPUT {
         dx: 0,
         dy: 0, // no movement
         mouseData: mouse_data,
         dwFlags: dw_flags,
         time: 0,
         dwExtraInfo: 0,
-    };
-    send_mouse_input(mi);
+    })
 }
 
 fn scroll(axis: u8, value: i32) {
@@ -369,7 +404,65 @@ fn linux_keycode_to_windows_scancode(linux_keycode: u32) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::union_to_screen;
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SENT: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn recording_emulation() -> WindowsEmulation {
+        WindowsEmulation {
+            send_mouse: |mi| SENT.with_borrow_mut(|s| s.push((mi.dwFlags.0, mi.mouseData))),
+            ..WindowsEmulation::new().unwrap()
+        }
+    }
+
+    async fn button(emulation: &mut WindowsEmulation, button: u32, state: u32) {
+        let event = PointerEvent::Button {
+            time: 0,
+            button,
+            state,
+        };
+        emulation.consume(Event::Pointer(event), 0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn destroy_releases_a_held_button_once() {
+        let mut emulation = recording_emulation();
+        button(&mut emulation, BTN_MIDDLE, 1).await;
+        emulation.destroy(0).await;
+        emulation.destroy(0).await;
+        assert_eq!(
+            SENT.take(),
+            [(MOUSEEVENTF_MIDDLEDOWN.0, 0), (MOUSEEVENTF_MIDDLEUP.0, 0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn terminate_releases_every_held_button() {
+        let mut emulation = recording_emulation();
+        for b in [BTN_LEFT, BTN_BACK, BTN_FORWARD] {
+            button(&mut emulation, b, 1).await;
+        }
+        SENT.take();
+        emulation.terminate().await;
+        let sent = SENT.take();
+        assert_eq!(sent.len(), 3);
+        assert!(sent.contains(&(MOUSEEVENTF_LEFTUP.0, 0)));
+        assert!(sent.contains(&(MOUSEEVENTF_XUP.0, u32::from(XBUTTON1))));
+        assert!(sent.contains(&(MOUSEEVENTF_XUP.0, u32::from(XBUTTON2))));
+    }
+
+    #[tokio::test]
+    async fn a_completed_click_leaves_nothing_to_release() {
+        let mut emulation = recording_emulation();
+        button(&mut emulation, BTN_RIGHT, 1).await;
+        button(&mut emulation, BTN_RIGHT, 0).await;
+        SENT.take();
+        emulation.destroy(0).await;
+        assert!(SENT.take().is_empty());
+    }
 
     #[test]
     fn union_to_screen_is_identity_when_the_primary_is_top_left() {
